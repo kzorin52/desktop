@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Fri, 18 Dec 2026 05:45:06 +0300
+Subject: [PATCH] feat: play loud music with less distortion
+
+---
+ Telegram/CMakeLists.txt                       |  2 +
+ Telegram/Resources/tele/translations/ru.json  |  2 +
+ Telegram/Resources/tele/translations/uk.json  |  2 +
+ .../media/audio/media_audio_ffmpeg_loader.cpp |  6 +-
+ .../media/audio/media_audio_ffmpeg_loader.h   |  4 ++
+ .../media/audio/media_audio_loaders.cpp       |  2 +
+ .../SourceFiles/settings/settings_tele.cpp    |  4 ++
+ .../SourceFiles/tele/tele_music_audio.cpp     | 59 +++++++++++++++++++
+ Telegram/SourceFiles/tele/tele_music_audio.h  | 22 +++++++
+ Telegram/SourceFiles/tele/tele_options.cpp    | 11 ++++
+ Telegram/SourceFiles/tele/tele_options.h      |  2 +
+ .../SourceFiles/tele/tele_settings_io.cpp     |  1 +
+ Telegram/SourceFiles/tele/tele_volumes.cpp    |  8 +++
+ Telegram/SourceFiles/tele/tele_volumes.h      |  1 +
+ 14 files changed, 125 insertions(+), 1 deletion(-)
+ create mode 100644 Telegram/SourceFiles/tele/tele_music_audio.cpp
+ create mode 100644 Telegram/SourceFiles/tele/tele_music_audio.h
+
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index 0a38ac197323c84f6c7be192a2751c10531eda11..5f68b0704fdc99f891ec5c5e818021be952c2967 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -3421,6 +3421,8 @@ PRIVATE
+     tele/tele_photo_padding.h
+     tele/tele_volumes.cpp
+     tele/tele_volumes.h
++    tele/tele_music_audio.cpp
++    tele/tele_music_audio.h
+     tele/tele_past_limit.cpp
+     tele/tele_past_limit.h
+     tele/tele_peek.cpp
+diff --git a/Telegram/Resources/tele/translations/ru.json b/Telegram/Resources/tele/translations/ru.json
+index f2b58a51f4e625df3ce24bd0f7d91b065c967cd1..d87f59fa6460ba6a24f4ec760e743a983296306d 100644
+--- a/Telegram/Resources/tele/translations/ru.json
++++ b/Telegram/Resources/tele/translations/ru.json
+@@ -778,6 +778,7 @@
+ 		"Classic Open Sans": "Классический Open Sans",
+ 		"Classic text padding": "Классические отступы текста",
+ 		"Classic update button": "Классическая кнопка обновления",
++		"Cleaner music sound": "Более чистый звук музыки",
+ 		"Clear": "Очистить",
+ 		"Clear %1 deleted messages from this chat? They were kept only on this device.": {
+ 			"one": "Очистить %1 удалённое сообщение в этом чате? Оно хранилось только на этом устройстве.",
+@@ -1464,6 +1465,7 @@
+ 		"Loop": "Повтор",
+ 		"Loop videos": "Зацикливать видео",
+ 		"Lottie JSON (.tgs)": "Lottie JSON (.tgs)",
++		"Loud tracks distort less, starting with the next one.": "Громкие треки меньше искажаются, начиная со следующего.",
+ 		"Lowercase everything": "Всё строчными буквами",
+ 		"MP4 Video (*.mp4)": "Видео MP4 (*.mp4)",
+ 		"MP4 can't be transparent, so it gets the profile background.": "MP4 не может быть прозрачным, поэтому получит фон профиля.",
+diff --git a/Telegram/Resources/tele/translations/uk.json b/Telegram/Resources/tele/translations/uk.json
+index 93009cc1b749283dfbd0bec0966068f44796b59a..796b12cdda3b4f6892962bc9d4fa570b325e0012 100644
+--- a/Telegram/Resources/tele/translations/uk.json
++++ b/Telegram/Resources/tele/translations/uk.json
+@@ -778,6 +778,7 @@
+ 		"Classic Open Sans": "Класичний Open Sans",
+ 		"Classic text padding": "Класичні відступи тексту",
+ 		"Classic update button": "Класична кнопка оновлення",
++		"Cleaner music sound": "Чистіший звук музики",
+ 		"Clear": "Очистити",
+ 		"Clear %1 deleted messages from this chat? They were kept only on this device.": {
+ 			"one": "Очистити %1 видалене повідомлення в цьому чаті? Воно зберігалося лише на цьому пристрої.",
+@@ -1464,6 +1465,7 @@
+ 		"Loop": "Повтор",
+ 		"Loop videos": "Зациклювати відео",
+ 		"Lottie JSON (.tgs)": "Lottie JSON (.tgs)",
++		"Loud tracks distort less, starting with the next one.": "Гучні треки менше спотворюються, починаючи з наступного.",
+ 		"Lowercase everything": "Усе малими літерами",
+ 		"MP4 Video (*.mp4)": "Відео MP4 (*.mp4)",
+ 		"MP4 can't be transparent, so it gets the profile background.": "MP4 не може бути прозорим, тому матиме фон профілю.",
+diff --git a/Telegram/SourceFiles/media/audio/media_audio_ffmpeg_loader.cpp b/Telegram/SourceFiles/media/audio/media_audio_ffmpeg_loader.cpp
+index 0ea32fd815d463eb0c455a394171c16b3622ab1e..3aa54cd66ffe08fe473a9458cd3f0ea9a8f2b755 100644
+--- a/Telegram/SourceFiles/media/audio/media_audio_ffmpeg_loader.cpp
++++ b/Telegram/SourceFiles/media/audio/media_audio_ffmpeg_loader.cpp
+@@ -283,6 +283,7 @@ bool AbstractAudioFFMpegLoader::initUsingContext(
+ 		}
+ 	}
+ 
++	Tele::MusicAudio::Configure(*this);
+ 	createSpeedFilter(speed);
+ 
+ 	return true;
+@@ -336,6 +337,9 @@ auto AbstractAudioFFMpegLoader::readFromReadyContext(
+ 	}
+ 
+ 	if (error.code() == AVERROR_EOF) {
++		if (const auto tail = Tele::MusicAudio::Drain(*this)) {
++			return *tail;
++		}
+ 		enqueueFramesFinished();
+ 		if (!_filterGraph) {
+ 			return ReadError::EndOfFile;
+@@ -428,7 +432,7 @@ bool AbstractAudioFFMpegLoader::initResampleUsingFormat() {
+ 	if (error || !_swrContext) {
+ 		LogError(u"swr_alloc_set_opts2"_q, error);
+ 		return false;
+-	} else if (AvErrorWrap error = swr_init(_swrContext)) {
++	} else if (AvErrorWrap error = Tele::MusicAudio::Init(_swrContext, _floatMusic)) {
+ 		LogError(u"swr_init"_q, error);
+ 		return false;
+ 	}
+diff --git a/Telegram/SourceFiles/media/audio/media_audio_ffmpeg_loader.h b/Telegram/SourceFiles/media/audio/media_audio_ffmpeg_loader.h
+index ced85cd0a739c41c6a67051541ecee6da6e4b750..a9773502f6935615d29fb0f742c8b8f7355a344b 100644
+--- a/Telegram/SourceFiles/media/audio/media_audio_ffmpeg_loader.h
++++ b/Telegram/SourceFiles/media/audio/media_audio_ffmpeg_loader.h
+@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ #include "media/audio/media_audio.h"
+ #include "media/audio/media_audio_loader.h"
++#include "tele/tele_music_audio.h"
+ #include "media/streaming/media_streaming_utility.h"
+ 
+ extern "C" {
+@@ -116,6 +117,9 @@ protected:
+ 	[[nodiscard]] ReadResult replaceFrameAndRead(FFmpeg::FramePointer frame);
+ 
+ private:
++	friend struct Tele::MusicAudio;
++	bool _floatMusic = false;
++
+ 	struct EnqueuedFrame {
+ 		int64 position = 0;
+ 		int64 samples = 0;
+diff --git a/Telegram/SourceFiles/media/audio/media_audio_loaders.cpp b/Telegram/SourceFiles/media/audio/media_audio_loaders.cpp
+index 351db2eb50870a8ff70421d1a82b0c63ff6c1fc1..2fa185378359658317333f759f80ba62979de1d3 100644
+--- a/Telegram/SourceFiles/media/audio/media_audio_loaders.cpp
++++ b/Telegram/SourceFiles/media/audio/media_audio_loaders.cpp
+@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "media/audio/media_audio_ffmpeg_loader.h"
+ #include "media/audio/media_child_ffmpeg_loader.h"
+ #include "media/media_common.h"
++#include "tele/tele_music_audio.h"
+ 
+ namespace Media {
+ namespace Player {
+@@ -445,6 +446,7 @@ Loaders::SetupLoaderResult Loaders::setupLoader(
+ 				Audio::DeviceFrequency());
+ 		}
+ 		l = loader->get();
++		Tele::MusicAudio::Prepare(l, audio);
+ 
+ 		track->speed = track->nextSpeed;
+ 		if (!l->open(positionMs, track->speed)) {
+diff --git a/Telegram/SourceFiles/settings/settings_tele.cpp b/Telegram/SourceFiles/settings/settings_tele.cpp
+index 62e955f4672265d75ffeb45a03f443de76a65b46..bc8789bfe17034b5c79d1fb0ecae1e580ac18ac0 100644
+--- a/Telegram/SourceFiles/settings/settings_tele.cpp
++++ b/Telegram/SourceFiles/settings/settings_tele.cpp
+@@ -3140,6 +3140,10 @@ void FillInterface(SectionBuilder &builder) {
+ 	AddGroupDivider(builder);
+ 	AddGroupTitle(builder, u"Playback"_q);
+ 	AddPlaybackVolumes(builder);
++	AddOptionToggle(
++		builder,
++		::Tele::kOptionMusicQuality,
++		{ u"audio"_q, u"quality"_q, u"clipping"_q, u"crackling"_q, u"flac"_q });
+ 	AddOptionToggle(
+ 		builder,
+ 		::Tele::kOptionShortMediaPosition,
+diff --git a/Telegram/SourceFiles/tele/tele_music_audio.cpp b/Telegram/SourceFiles/tele/tele_music_audio.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5009ce29abcc01277299ee3861ec4404b164968d
+--- /dev/null
++++ b/Telegram/SourceFiles/tele/tele_music_audio.cpp
+@@ -0,0 +1,59 @@
++#include "tele/tele_music_audio.h"
++
++#include "media/audio/media_audio_ffmpeg_loader.h"
++#include "tele/tele_volumes.h"
++
++#include <alext.h>
++
++namespace Tele {
++
++void MusicAudio::Prepare(Media::AudioPlayerLoader *loader, const AudioMsgId &id) {
++	if (id.type() == AudioMsgId::Type::Song
++		&& HighQualityMusicEnabled()
++		&& alIsExtensionPresent("AL_EXT_FLOAT32")) {
++		static_cast<Media::AbstractAudioFFMpegLoader*>(loader)->_floatMusic = true;
++	}
++}
++
++void MusicAudio::Configure(Media::AbstractAudioFFMpegLoader &loader) {
++	if (loader._floatMusic) {
++		loader._swrDstSampleFormat = AV_SAMPLE_FMT_FLT;
++		loader._outputSampleSize = loader._outputChannels * sizeof(float);
++		loader._outputFormat = (loader._outputChannels == 1)
++			? AL_FORMAT_MONO_FLOAT32
++			: AL_FORMAT_STEREO_FLOAT32;
++	}
++}
++
++int MusicAudio::Init(SwrContext *context, bool music) {
++	if (music) {
++		av_opt_set_double(context, "rematrix_maxval", 1., 0);
++		av_opt_set_int(context, "filter_size", 96, 0);
++		av_opt_set_double(context, "cutoff", 0.985, 0);
++	}
++	return swr_init(context);
++}
++
++auto MusicAudio::Drain(Media::AbstractAudioFFMpegLoader &loader)
++-> std::optional<Media::AudioPlayerLoader::ReadResult> {
++	using Error = Media::AudioPlayerLoader::ReadError;
++	if (!loader._floatMusic || !loader._swrContext
++		|| loader._swrSrcRate == loader._swrDstRate
++		|| loader._framesQueuedIndex >= 0) {
++		return std::nullopt;
++	}
++	if (!loader.ensureResampleSpaceAvailable(1)) {
++		return Error::Other;
++	}
++	const auto frame = loader._resampledFrame.get();
++	const auto count = swr_convert(loader._swrContext,
++		frame->extended_data, loader._resampledFrameCapacity, nullptr, 0);
++	if (count < 0) {
++		return Error::Other;
++	} else if (count) {
++		return loader.readOrBufferForFilter(frame, count);
++	}
++	return std::nullopt;
++}
++
++} // namespace Tele
+diff --git a/Telegram/SourceFiles/tele/tele_music_audio.h b/Telegram/SourceFiles/tele/tele_music_audio.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5c469bd4e69592ac69a4ddb9d3614d76b1a4dfe
+--- /dev/null
++++ b/Telegram/SourceFiles/tele/tele_music_audio.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include "media/audio/media_audio_loader.h"
++
++namespace Media {
++class AbstractAudioFFMpegLoader;
++} // namespace Media
++
++class AudioMsgId;
++struct SwrContext;
++
++namespace Tele {
++
++struct MusicAudio {
++	static void Prepare(Media::AudioPlayerLoader *loader, const AudioMsgId &id);
++	static void Configure(Media::AbstractAudioFFMpegLoader &loader);
++	[[nodiscard]] static int Init(SwrContext *context, bool music);
++	[[nodiscard]] static auto Drain(Media::AbstractAudioFFMpegLoader &loader)
++		-> std::optional<Media::AudioPlayerLoader::ReadResult>;
++};
++
++} // namespace Tele
+diff --git a/Telegram/SourceFiles/tele/tele_options.cpp b/Telegram/SourceFiles/tele/tele_options.cpp
+index cbca307c0ceb8d61066d980b2fac5e8b1eb0d1ec..bf42553af8746f4c77c5c147ee169f901acfc05a 100644
+--- a/Telegram/SourceFiles/tele/tele_options.cpp
++++ b/Telegram/SourceFiles/tele/tele_options.cpp
+@@ -134,6 +134,7 @@ const char kOptionMergeIdDc[] = "tele-merge-id-dc";
+ const char kOptionMediaUploadDate[] = "tele-media-upload-date";
+ const char kOptionMessageIdMenu[] = "tele-message-id-menu";
+ const char kOptionShortMediaPosition[] = "tele-short-media-position";
++const char kOptionMusicQuality[] = "tele-music-quality";
+ const char kOptionEditTime[] = "tele-edit-time";
+ const char kOptionForwardOriginalDate[] = "tele-forward-original-date";
+ const char kOptionHideIgnored[] = "tele-hide-ignored";
+@@ -1126,6 +1127,12 @@ base::options::option<QString> HiddenWordsOption({
+ 	.name = "Hidden words",
+ });
+ 
++base::options::toggle MusicQualityOption({
++	.id = kOptionMusicQuality,
++	.name = "Cleaner music sound",
++	.description = "Loud tracks distort less, starting with the next one.",
++});
++
+ base::options::toggle ShortMediaPositionOption({
+ 	.id = kOptionShortMediaPosition,
+ 	.name = "Remember where shorter media stopped",
+@@ -3316,6 +3323,10 @@ rpl::producer<QString> HiddenWordsValue() {
+ 	});
+ }
+ 
++bool MusicQuality() {
++	return MusicQualityOption.value();
++}
++
+ bool ShortMediaPosition() {
+ 	return ShortMediaPositionOption.value();
+ }
+diff --git a/Telegram/SourceFiles/tele/tele_options.h b/Telegram/SourceFiles/tele/tele_options.h
+index 52b10a07cc8dfbb217f846e595a501d7938e5688..4bfa8f10ec6a6a6190009fe8b3eddcdd5e22b6a4 100644
+--- a/Telegram/SourceFiles/tele/tele_options.h
++++ b/Telegram/SourceFiles/tele/tele_options.h
+@@ -134,6 +134,7 @@ extern const char kOptionIgnoredUsers[];
+ extern const char kOptionHiddenWords[];
+ extern const char kOptionMessageSeconds[];
+ extern const char kOptionShortMediaPosition[];
++extern const char kOptionMusicQuality[];
+ extern const char kOptionEditTime[];
+ extern const char kOptionForwardOriginalDate[];
+ extern const char kOptionHideStakingOffer[];
+@@ -517,6 +518,7 @@ void SetIgnoredList(const QString &value);
+ void SetHiddenWords(const QString &value);
+ [[nodiscard]] rpl::producer<QString> HiddenWordsValue();
+ [[nodiscard]] bool ShortMediaPosition();
++[[nodiscard]] bool MusicQuality();
+ [[nodiscard]] bool EditTime();
+ [[nodiscard]] rpl::producer<bool> EditTimeValue();
+ [[nodiscard]] bool ForwardOriginalDate();
+diff --git a/Telegram/SourceFiles/tele/tele_settings_io.cpp b/Telegram/SourceFiles/tele/tele_settings_io.cpp
+index b90293f1dc192de33adc025a5c92ab5357203a7b..b4579918e0b7cec2d9f67c4d0e8a76eefebb5346 100644
+--- a/Telegram/SourceFiles/tele/tele_settings_io.cpp
++++ b/Telegram/SourceFiles/tele/tele_settings_io.cpp
+@@ -259,6 +259,7 @@ struct Spec {
+ 		Toggle(kOptionIgnoreInMenu),
+ 		Toggle(kOptionMessageSeconds),
+ 		Toggle(kOptionShortMediaPosition),
++		Toggle(kOptionMusicQuality),
+ 		Toggle(kOptionEditTime),
+ 		Toggle(kOptionForwardOriginalDate),
+ 		Toggle(kOptionEditHistory),
+diff --git a/Telegram/SourceFiles/tele/tele_volumes.cpp b/Telegram/SourceFiles/tele/tele_volumes.cpp
+index 07388a13dd7d8ca0d9e2122dcdc0a7e756921cba..e6eb563e054dca1e8cfa299b287dc32fc7813877 100644
+--- a/Telegram/SourceFiles/tele/tele_volumes.cpp
++++ b/Telegram/SourceFiles/tele/tele_volumes.cpp
+@@ -1,4 +1,5 @@
+ #include "tele/tele_volumes.h"
++#include "tele/tele_options.h"
+ 
+ #include "base/options.h"
+ #include "core/application.h"
+@@ -42,6 +43,7 @@ base::options::option<int> RememberedRoundVolume({
+ });
+ 
+ struct VolumeState {
++	std::atomic<bool> musicQuality = false;
+ 	std::array<std::atomic<int>, 4> cached{};
+ 	rpl::event_stream<> changes;
+ 	rpl::lifetime lifetime;
+@@ -90,6 +92,7 @@ void Migrate() {
+ }
+ 
+ void RefreshCache() {
++	State().musicQuality.store(MusicQuality(), std::memory_order_relaxed);
+ 	auto &settings = Core::App().settings();
+ 	const auto values = std::array{
+ 		Encode(settings.songVolume()),
+@@ -154,6 +157,7 @@ void InitializePlaybackVolumes() {
+ 	Migrate();
+ 	RefreshCache();
+ 	rpl::merge(
++		base::options::lookup<bool>(kOptionMusicQuality).changes(),
+ 		Core::App().settings().songVolumeChanges() | rpl::to_empty,
+ 		Core::App().settings().videoVolumeChanges() | rpl::to_empty,
+ 		VoiceVolume.changes(),
+@@ -168,6 +172,10 @@ void InitializePlaybackVolumes() {
+ 	}, state.lifetime);
+ }
+ 
++bool HighQualityMusicEnabled() {
++	return State().musicQuality.load(std::memory_order_relaxed);
++}
++
+ double AudioPlaybackVolume(PlaybackCategory category) {
+ 	return Decode(State().cached[int(category)].load(std::memory_order_relaxed));
+ }
+diff --git a/Telegram/SourceFiles/tele/tele_volumes.h b/Telegram/SourceFiles/tele/tele_volumes.h
+index f1fa0be8679bddcffa5b799c2292e47690f367cd..589647dac2c0b23e584379dc28ebb508b01674fa 100644
+--- a/Telegram/SourceFiles/tele/tele_volumes.h
++++ b/Telegram/SourceFiles/tele/tele_volumes.h
+@@ -35,5 +35,6 @@ void TogglePlaybackVolume(PlaybackCategory category);
+ 
+ // Audio threads: lock-free cache, initialized before playback starts.
+ [[nodiscard]] double AudioPlaybackVolume(PlaybackCategory category);
++[[nodiscard]] bool HighQualityMusicEnabled();
+ 
+ } // namespace Tele

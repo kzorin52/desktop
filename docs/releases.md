@@ -2,7 +2,13 @@
 
 every tele patch, grouped by the release that brought it, newest first. [features](features.md) has the same rows grouped by settings page. release notes and the in-app what's new are made from these rows, so their format is strict: see [the patch row](development.md#the-patch-row).
 
-all 462 patches, newest release first.
+all 463 patches, newest release first.
+
+### [tele 34](https://github.com/gettele/desktop/releases/tag/v7.5.3-tele.34)
+
+| # | what it does | where to toggle |
+|---|---|---|
+| [443](../patches/tdesktop/0443-feat-play-loud-music-with-less-distortion.patch) | cleaner music sound: loud tracks distort less, most noticeably mp3 and aac | tele → interface, off |
 
 ### [tele 33](https://github.com/gettele/desktop/releases/tag/v7.5.3-tele.33)
 
