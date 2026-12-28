@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 22:36:48 +0300
+Subject: [PATCH] feat: parse message dates faster on phones
+
+---
+ base/unixtime.cpp | 45 ++++++++++++++++++++++++++++++++++++++++++---
+ base/unixtime.h   |  2 ++
+ 2 files changed, 44 insertions(+), 3 deletions(-)
+
+diff --git a/base/unixtime.cpp b/base/unixtime.cpp
+index 44e495e855bc451f112c4ee9fcfadf1c70423d13..a4d3d691142926b264bba3f7eada4cf7adc89297 100644
+--- a/base/unixtime.cpp
++++ b/base/unixtime.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include <QDateTime>
+ #include <QReadWriteLock>
++#include <array>
++#include <chrono>
+ 
+ #ifdef Q_OS_WIN
+ #include <windows.h>
+@@ -22,6 +24,28 @@ namespace unixtime {
+ namespace {
+ 
+ constexpr auto kIgnoreTimeDifference = TimeId(3);
++constexpr auto kLocalTimeValid = std::chrono::seconds(1);
++constexpr auto kParsedCount = 16;
++
++struct LocalTimeCache {
++	struct Parsed {
++		qint64 value = 0;
++		QDateTime result;
++	};
++	std::chrono::steady_clock::time_point till;
++	std::array<Parsed, kParsedCount> parsed;
++	QDate today;
++};
++
++[[nodiscard]] LocalTimeCache &LocalTime() {
++	thread_local auto result = LocalTimeCache();
++	const auto now = std::chrono::steady_clock::now();
++	if (now >= result.till) {
++		result = LocalTimeCache();
++		result.till = now + kLocalTimeValid;
++	}
++	return result;
++}
+ 
+ std::atomic<bool> ValueUpdated/* = false*/;
+ std::atomic<TimeId> ValueShift/* = 0*/;
+@@ -179,9 +203,24 @@ rpl::producer<> updates() {
+ }
+ 
+ QDateTime parse(TimeId value) {
+-	return (value > 0)
+-		? QDateTime::fromSecsSinceEpoch(value - ValueShift)
+-		: QDateTime();
++	if (value <= 0) {
++		return QDateTime();
++	}
++	const auto unshifted = qint64(value - ValueShift);
++	auto &entry = LocalTime().parsed[uint64(unshifted) % kParsedCount];
++	if (entry.value != unshifted || entry.result.isNull()) {
++		entry.value = unshifted;
++		entry.result = QDateTime::fromSecsSinceEpoch(unshifted);
++	}
++	return entry.result;
++}
++
++QDate today() {
++	auto &cache = LocalTime();
++	if (cache.today.isNull()) {
++		cache.today = QDate::currentDate();
++	}
++	return cache.today;
+ }
+ 
+ TimeId serialize(const QDateTime &date) {
+diff --git a/base/unixtime.h b/base/unixtime.h
+index 8953d491fe7604df777c18812ba7d8a357c50836..0f531cec748507aeb996fd09c1c2187553f98580 100644
+--- a/base/unixtime.h
++++ b/base/unixtime.h
+@@ -8,6 +8,7 @@
+ 
+ #include "base/basic_types.h"
+ 
++class QDate;
+ class QDateTime;
+ 
+ namespace base {
+@@ -21,6 +22,7 @@ void update(TimeId now, bool force = false);
+ 
+ [[nodiscard]] QDateTime parse(TimeId value);
+ [[nodiscard]] TimeId serialize(const QDateTime &date);
++[[nodiscard]] QDate today();
+ 
+ [[nodiscard]] bool http_valid();
+ [[nodiscard]] TimeId http_now();

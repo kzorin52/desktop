@@ -28,6 +28,23 @@ on android qt also defines `Q_OS_LINUX`, so check mobile before linux. in cmake,
 
 to work on the interface without a phone, start a linux build with `-telemobile`.
 
+## how lists and pages are drawn
+
+on a phone the chat, the chat list and sliding pages are drawn as gpu layers, so a scroll step moves textures instead of repainting the screen. a frame has 8.3 ms at 120 hz.
+
+| part | where |
+|---|---|
+| textures inside the window's own render pass | qt patch `0007` and `lib_ui/ui/rhi/rhi_layer` |
+| a list in a ring texture; only new strips and changed parts are painted | `lib_ui/ui/widgets/scroll_layer` |
+| which lists use it, and their floating dates and avatars | `tele/mobile/list_layers` |
+| page slides, back swipe, side menu | `tele/mobile/page_motion` |
+
+- **repainting:** a layer keeps its pixels until something calls `update()` or `repaintItem()` for them. new code that changes how a row or a message looks has to do that, or the old picture stays.
+- **strips:** one paint can be split into several strips. don't advance an animation or mark an image as complete in the middle of it.
+- **without the patch:** lists and pages are painted the usual way: slower, same picture. `kListsOnLayers` in `list_layers.cpp` turns off only the lists.
+- **android:** most of patch `0007` is shared qt code, but it was only built for ios. the files in `plugins/platforms/ios` need an android counterpart, and the backing store has to flush through rhi.
+- **desktop:** linux builds with stock qt don't use layers, not even with `-telemobile`. check layers in the simulator.
+
 ## building for iphone
 
 you need an apple silicon mac with xcode and homebrew's `cmake`, `ninja`, `meson` and `ccache`. sources, libraries and builds all go to `~/tele-ios` on the mac; `TELE_IOS_ROOT` moves everything but the synced tree.

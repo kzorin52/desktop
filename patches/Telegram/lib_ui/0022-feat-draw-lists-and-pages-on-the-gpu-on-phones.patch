@@ -1,0 +1,3247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 22:36:47 +0300
+Subject: [PATCH] feat: draw lists and pages on the gpu on phones
+
+---
+ CMakeLists.txt                                |  10 +
+ ui/cached_shapes.cpp                          | 172 ++++
+ ui/cached_shapes.h                            |  20 +
+ ui/effects/animations.cpp                     |  46 +-
+ ui/effects/animations.h                       |   3 +
+ ui/effects/spoiler_mess.cpp                   |  30 +-
+ ui/effects/spoiler_mess.h                     |   1 +
+ ui/image/image_prepare.cpp                    |  18 +-
+ ui/rhi/rhi_layer.cpp                          | 751 ++++++++++++++++++
+ ui/rhi/rhi_layer.h                            |  79 ++
+ ui/style/style_core_icon.cpp                  |  31 +
+ ui/style/style_core_icon.h                    |  12 +
+ ui/text/text_shaped_lines.cpp                 | 150 ++++
+ ui/text/text_shaped_lines.h                   |  51 ++
+ ui/text/text_shaper.h                         |   2 +
+ ui/text/text_shaper_pango.cpp                 |   3 +
+ ui/text/text_shaper_qt.cpp                    | 299 ++++++-
+ ui/ui_utility.cpp                             |   2 +
+ ui/widgets/elastic_scroll.cpp                 |  71 +-
+ ui/widgets/elastic_scroll.h                   |   8 +-
+ ui/widgets/fields/input_field.cpp             |  10 +-
+ ui/widgets/fields/input_field.h               |   3 +-
+ .../menu/menu_add_action_callback_factory.cpp |  25 +
+ .../menu/menu_add_action_callback_factory.h   |   9 +
+ ui/widgets/scroll_area.cpp                    |   6 +-
+ ui/widgets/scroll_layer.cpp                   | 614 ++++++++++++++
+ ui/widgets/scroll_layer.h                     | 116 +++
+ 27 files changed, 2452 insertions(+), 90 deletions(-)
+ create mode 100644 ui/cached_shapes.cpp
+ create mode 100644 ui/cached_shapes.h
+ create mode 100644 ui/rhi/rhi_layer.cpp
+ create mode 100644 ui/rhi/rhi_layer.h
+ create mode 100644 ui/text/text_shaped_lines.cpp
+ create mode 100644 ui/text/text_shaped_lines.h
+ create mode 100644 ui/widgets/scroll_layer.cpp
+ create mode 100644 ui/widgets/scroll_layer.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 59b07b584e65b2fa5654d227cf8f4fdc538c7ef4..dba5d6f23893ef6e94f1c1e5b2bca4c5ca887f32 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -94,6 +94,8 @@ PRIVATE
+     ui/gl/gl_window.h
+     ui/rhi/rhi_image.cpp
+     ui/rhi/rhi_image.h
++    ui/rhi/rhi_layer.cpp
++    ui/rhi/rhi_layer.h
+     ui/rhi/rhi_renderer.h
+     ui/rhi/rhi_shader.cpp
+     ui/rhi/rhi_shader.h
+@@ -213,6 +215,8 @@ PRIVATE
+     ui/text/text_isolated_emoji.h
+     ui/text/text_renderer.cpp
+     ui/text/text_renderer.h
++    ui/text/text_shaped_lines.cpp
++    ui/text/text_shaped_lines.h
+     ui/text/text_shaper.h
+     ui/text/text_shaper_pango.cpp
+     ui/text/text_shaper_qt.cpp
+@@ -280,6 +284,8 @@ PRIVATE
+     ui/widgets/menu/menu_toggle.h
+     ui/widgets/elastic_scroll.cpp
+     ui/widgets/elastic_scroll.h
++    ui/widgets/scroll_layer.cpp
++    ui/widgets/scroll_layer.h
+     ui/widgets/kinetic_scroller.cpp
+     ui/widgets/kinetic_scroller.h
+     ui/widgets/pill_tabs.cpp
+@@ -345,6 +351,8 @@ PRIVATE
+     ui/integration.h
+     ui/main_queue_processor.cpp
+     ui/main_queue_processor.h
++    ui/cached_shapes.cpp
++    ui/cached_shapes.h
+     ui/painter.cpp
+     ui/painter.h
+     ui/ph.cpp
+@@ -398,6 +406,8 @@ endif()
+ if (DESKTOP_APP_USE_PANGO)
+     remove_target_sources(lib_ui ${src_loc}
+         ui/text/text_bidi_algorithm.h
++        ui/text/text_shaped_lines.cpp
++        ui/text/text_shaped_lines.h
+         ui/text/text_shaper_qt.cpp
+         ui/text/text_stack_engine.cpp
+         ui/text/text_stack_engine.h
+diff --git a/ui/cached_shapes.cpp b/ui/cached_shapes.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..81e64cd44aae8c681453d58af2700ade4f0d8e4f
+--- /dev/null
++++ b/ui/cached_shapes.cpp
+@@ -0,0 +1,172 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "ui/cached_shapes.h"
++
++#include "ui/painter.h"
++
++#include <QtCore/QThread>
++
++namespace Ui {
++namespace {
++
++constexpr auto kMaxShapes = 32;
++constexpr auto kMaxShapeBytes = 256 * 1024;
++constexpr auto kMaxBytes = 512 * 1024;
++
++struct ShapeKey {
++	QSize size;
++	float64 radius = 0.;
++	QRgb color = 0;
++	int ratio = 0;
++
++	friend inline bool operator==(
++		const ShapeKey &,
++		const ShapeKey &) = default;
++};
++
++struct Shape {
++	ShapeKey key;
++	QImage image;
++};
++
++[[nodiscard]] std::vector<Shape> &Shapes() {
++	static auto Result = std::vector<Shape>();
++	return Result;
++}
++
++[[nodiscard]] int CacheableRatio(const QPainter &p) {
++	const auto &transform = p.deviceTransform();
++	const auto ratio = int(transform.m11());
++	const auto whole = [](float64 value) {
++		return value == std::floor(value);
++	};
++	return (transform.type() <= QTransform::TxScale
++		&& ratio > 0
++		&& transform.m11() == ratio
++		&& transform.m22() == ratio
++		&& whole(transform.dx())
++		&& whole(transform.dy())
++		&& p.opacity() == 1.
++		&& p.compositionMode() == QPainter::CompositionMode_SourceOver
++		&& p.device()->devicePixelRatio() == ratio
++		&& QThread::isMainThread())
++		? ratio
++		: 0;
++}
++
++template <typename Paint>
++[[nodiscard]] const QImage &Lookup(const ShapeKey &key, Paint &&paint) {
++	auto &shapes = Shapes();
++	const auto i = ranges::find(shapes, key, &Shape::key);
++	if (i != end(shapes)) {
++		std::rotate(begin(shapes), i, i + 1);
++		return shapes.front().image;
++	}
++	auto image = QImage(
++		key.size * key.ratio,
++		QImage::Format_ARGB32_Premultiplied);
++	image.setDevicePixelRatio(key.ratio);
++	image.fill(Qt::transparent);
++	{
++		auto p = QPainter(&image);
++		auto hq = PainterHighQualityEnabler(p);
++		p.setPen(Qt::NoPen);
++		p.setBrush(QColor::fromRgba(key.color));
++		paint(p);
++	}
++	shapes.insert(begin(shapes), Shape{ key, std::move(image) });
++	auto bytes = 0;
++	const auto till = ranges::find_if(shapes, [&](const Shape &shape) {
++		bytes += shape.image.sizeInBytes();
++		return (bytes > kMaxBytes);
++	});
++	shapes.erase(till, end(shapes));
++	if (shapes.size() > kMaxShapes) {
++		shapes.resize(kMaxShapes);
++	}
++	return shapes.front().image;
++}
++
++void DrawPart(
++		QPainter &p,
++		QPoint position,
++		const QImage &image,
++		QRect part,
++		int ratio) {
++	if (ratio <= 2) {
++		p.drawImage(QRect(position, part.size() / ratio), image, part);
++		return;
++	}
++	const auto was = p.worldTransform();
++	p.scale(1. / ratio, 1. / ratio);
++	p.drawImage(QRect(position * ratio, part.size()), image, part);
++	p.setWorldTransform(was);
++}
++
++} // namespace
++
++void PaintCachedEllipse(QPainter &p, QRect rect, const QColor &color) {
++	const auto ratio = CacheableRatio(p);
++	const auto bytes = rect.width() * rect.height() * ratio * ratio * 4;
++	if (!ratio || rect.isEmpty() || bytes > kMaxShapeBytes) {
++		auto hq = PainterHighQualityEnabler(p);
++		p.setPen(Qt::NoPen);
++		p.setBrush(color);
++		p.drawEllipse(rect);
++		return;
++	}
++	const auto &image = Lookup({
++		.size = rect.size(),
++		.color = color.rgba(),
++		.ratio = ratio,
++	}, [&](QPainter &q) {
++		q.drawEllipse(QRect(QPoint(), rect.size()));
++	});
++	DrawPart(p, rect.topLeft(), image, image.rect(), ratio);
++}
++
++void PaintCachedVerticalBar(
++		QPainter &p,
++		QRect rect,
++		float64 radius,
++		const QColor &color) {
++	const auto cap = int(std::ceil(radius));
++	const auto ratio = CacheableRatio(p);
++	if (!ratio
++		|| rect.height() <= 4 * cap
++		|| rect.width() < 2 * radius) {
++		auto hq = PainterHighQualityEnabler(p);
++		p.setPen(Qt::NoPen);
++		p.setBrush(color);
++		p.drawRoundedRect(rect, radius, radius);
++		return;
++	}
++	const auto caps = QSize(rect.width(), 4 * cap);
++	const auto &image = Lookup({
++		.size = caps,
++		.radius = radius,
++		.color = color.rgba(),
++		.ratio = ratio,
++	}, [&](QPainter &q) {
++		q.drawRoundedRect(QRect(QPoint(), caps), radius, radius);
++	});
++	const auto part = QSize(rect.width(), cap) * ratio;
++	DrawPart(p, rect.topLeft(), image, QRect(QPoint(), part), ratio);
++	p.fillRect(rect.marginsRemoved({ 0, cap, 0, cap }), color);
++	DrawPart(
++		p,
++		rect.topLeft() + QPoint(0, rect.height() - cap),
++		image,
++		QRect(QPoint(0, 3 * cap * ratio), part),
++		ratio);
++}
++
++void ClearCachedShapes() {
++	Shapes().clear();
++}
++
++} // namespace Ui
+diff --git a/ui/cached_shapes.h b/ui/cached_shapes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a2c6de7bba32a8130fab347ea1e09a79b92f341
+--- /dev/null
++++ b/ui/cached_shapes.h
+@@ -0,0 +1,20 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++namespace Ui {
++
++void PaintCachedEllipse(QPainter &p, QRect rect, const QColor &color);
++void PaintCachedVerticalBar(
++	QPainter &p,
++	QRect rect,
++	float64 radius,
++	const QColor &color);
++
++void ClearCachedShapes();
++
++} // namespace Ui
+diff --git a/ui/effects/animations.cpp b/ui/effects/animations.cpp
+index 10771101d3e5f599f430166aec389ffc06477cdf..de6dde5e7c0a24f769e2e756ab4ed5f8dceddbd5 100644
+--- a/ui/effects/animations.cpp
++++ b/ui/effects/animations.cpp
+@@ -79,10 +79,27 @@ void Basic::stop() {
+ 	}
+ }
+ 
++void Basic::sleepTill(crl::time when) {
++	Expects(ManagerInstance != nullptr);
++
++	if (!animating() || _sleepTill == when) {
++		return;
++	}
++	_sleepTill = when;
++	if (!ManagerInstance->_updating) {
++		ManagerInstance->schedule();
++	}
++}
++
+ void Basic::restart() {
+ 	Expects(_started >= 0);
+ 
++	const auto slept = (_sleepTill != 0);
+ 	_started = crl::now();
++	sleepTill(0);
++	if (slept) {
++		ManagerInstance->_forceImmediateUpdate = true;
++	}
+ 
+ 	Ensures(_started >= 0);
+ }
+@@ -91,6 +108,7 @@ void Basic::markStarted() {
+ 	Expects(_started < 0);
+ 
+ 	_started = crl::now();
++	_sleepTill = 0;
+ 
+ 	Ensures(_started >= 0);
+ }
+@@ -112,7 +130,7 @@ Manager::Manager() {
+ 			return true;
+ 		}
+ #ifdef Q_OS_IOS
+-		if (!_active.empty()) {
++		if (!_active.empty() && !sleepingTill()) {
+ 			RequestDisplayFrame();
+ 		}
+ #endif // Q_OS_IOS
+@@ -194,6 +212,10 @@ void Manager::update() {
+ 
+ 	_lastUpdateTime = now;
+ 	const auto isFinished = [&](const ActiveBasicPointer &element) {
++		const auto raw = element.get();
++		if (raw && raw->_sleepTill > now) {
++			return false;
++		}
+ 		if (high > 0.
+ 			&& !(IsHighRate(element.get()) ? highDue : all)) {
+ 			return false;
+@@ -217,6 +239,21 @@ void Manager::update() {
+ 	}
+ }
+ 
++crl::time Manager::sleepingTill() const {
++	auto result = crl::time(0);
++	for (const auto &element : _active) {
++		const auto raw = element.get();
++		if (!raw) {
++			continue;
++		} else if (!raw->_sleepTill) {
++			return 0;
++		} else if (!result || raw->_sleepTill < result) {
++			result = raw->_sleepTill;
++		}
++	}
++	return result;
++}
++
+ void Manager::updateQueued() {
+ 	Expects(_timerId == 0);
+ 
+@@ -244,6 +281,13 @@ void Manager::schedule() {
+ 		if (_forceImmediateUpdate) {
+ 			_forceImmediateUpdate = false;
+ 			updateQueued();
++		} else if (const auto till = sleepingTill()) {
++			const auto wait = till - crl::now();
++			if (wait > 0) {
++				_timerId = startTimer(wait, Qt::PreciseTimer);
++			} else {
++				updateQueued();
++			}
+ 		} else if (HighRateTick() > 0.) {
+ 			const auto wait = HighRateNext - float64(crl::now());
+ 			if (wait >= 0.5) {
+diff --git a/ui/effects/animations.h b/ui/effects/animations.h
+index b49f4f2890abad20f1e2cb90cd302038f003a5e9..32fde950672d7d87ccfb7d4a94b1287b569f3533 100644
+--- a/ui/effects/animations.h
++++ b/ui/effects/animations.h
+@@ -33,6 +33,7 @@ public:
+ 
+ 	void start();
+ 	void stop();
++	void sleepTill(crl::time when);
+ 
+ 	[[nodiscard]] crl::time started() const;
+ 	[[nodiscard]] bool animating() const;
+@@ -52,6 +53,7 @@ private:
+ 	void markStopped();
+ 
+ 	crl::time _started = -1;
++	crl::time _sleepTill = 0;
+ 	Fn<bool(crl::time)> _callback;
+ 
+ };
+@@ -228,6 +230,7 @@ private:
+ 	void stop(not_null<Basic*> animation);
+ 
+ 	void schedule();
++	[[nodiscard]] crl::time sleepingTill() const;
+ 	void updateQueued();
+ 	void stopTimer();
+ 	not_null<const QObject*> delayedCallGuard() const;
+diff --git a/ui/effects/spoiler_mess.cpp b/ui/effects/spoiler_mess.cpp
+index 46f0c828fe0390da57b54d7d1cf6254ec349ae4d..12574251cfd7a8a7d54a246ac9833a07c0f7312b 100644
+--- a/ui/effects/spoiler_mess.cpp
++++ b/ui/effects/spoiler_mess.cpp
+@@ -85,6 +85,7 @@ public:
+ 
+ 	void add(not_null<SpoilerAnimation*> animation);
+ 	void remove(not_null<SpoilerAnimation*> animation);
++	void reschedule();
+ 
+ private:
+ 	void destroyIfEmpty();
+@@ -369,6 +370,7 @@ SpoilerAnimationManager::SpoilerAnimationManager(
+ 			i = _list.erase(i);
+ 		}
+ 	}
++	reschedule();
+ 	destroyIfEmpty();
+ })
+ , _list{ { animation } } {
+@@ -387,6 +389,17 @@ void SpoilerAnimationManager::remove(not_null<SpoilerAnimation*> animation) {
+ 	destroyIfEmpty();
+ }
+ 
++void SpoilerAnimationManager::reschedule() {
++	auto next = crl::time(0);
++	for (const auto &animation : _list) {
++		const auto update = animation->nextUpdate();
++		if (!next || update < next) {
++			next = update;
++		}
++	}
++	_animation.sleepTill(next);
++}
++
+ void SpoilerAnimationManager::destroyIfEmpty() {
+ 	if (_list.empty()) {
+ 		Assert(DefaultAnimationManager == this);
+@@ -855,7 +868,7 @@ SpoilerAnimation::~SpoilerAnimation() {
+ 
+ int SpoilerAnimation::index(crl::time now, bool paused) {
+ 	_scheduled = false;
+-	const auto add = std::min(now - _last, kDefaultFrameDuration);
++	const auto add = std::min(now - _last, 2 * kDefaultFrameDuration);
+ 	if (anim::Disabled()) {
+ 		paused = true;
+ 	}
+@@ -871,6 +884,9 @@ int SpoilerAnimation::index(crl::time now, bool paused) {
+ 		_animating = false;
+ 		Unregister(this);
+ 	}
++	if (_animating) {
++		DefaultAnimationManager->reschedule();
++	}
+ 	return absolute % kDefaultFramesCount;
+ }
+ 
+@@ -878,10 +894,18 @@ Fn<void()> SpoilerAnimation::repaintCallback() const {
+ 	return _repaint;
+ }
+ 
++crl::time SpoilerAnimation::nextUpdate() const {
++	return _last + (_scheduled
++		? kAutoPauseTimeout
++		: (kDefaultFrameDuration - (_accumulated % kDefaultFrameDuration)));
++}
++
+ bool SpoilerAnimation::repaint(crl::time now) {
+ 	if (!_scheduled) {
+-		_scheduled = true;
+-		_repaint();
++		if (now >= nextUpdate()) {
++			_scheduled = true;
++			_repaint();
++		}
+ 	} else if (_animating && _last && _last + kAutoPauseTimeout <= now) {
+ 		_animating = false;
+ 		return false;
+diff --git a/ui/effects/spoiler_mess.h b/ui/effects/spoiler_mess.h
+index 35bac0f930d8a31f3ca2db956681c89df2ece786..934ab14f41593d59ffd894866c345df585fdc28a 100644
+--- a/ui/effects/spoiler_mess.h
++++ b/ui/effects/spoiler_mess.h
+@@ -97,6 +97,7 @@ private:
+ 	friend class SpoilerAnimationManager;
+ 
+ 	[[nodiscard]] bool repaint(crl::time now);
++	[[nodiscard]] crl::time nextUpdate() const;
+ 
+ 	const Fn<void()> _repaint;
+ 	crl::time _accumulated = 0;
+diff --git a/ui/image/image_prepare.cpp b/ui/image/image_prepare.cpp
+index 2ab72689474a40bed5e1d08a1252467542c9ab96..43973c7a06f91b4b3462ddc3c6026a49b7166626 100644
+--- a/ui/image/image_prepare.cpp
++++ b/ui/image/image_prepare.cpp
+@@ -355,10 +355,26 @@ QImage EllipseMask(QSize size, double ratio) {
+ 	return result;
+ }
+ 
++[[nodiscard]] std::array<QImage, 4> CachedCornersMask(int radius) {
++	constexpr auto kMaxRadius = 16;
++	if (radius <= 0 || radius > kMaxRadius) {
++		return CornersMask(radius);
++	}
++	thread_local auto Masks = std::array<
++		std::array<QImage, 4>,
++		kMaxRadius>();
++	auto &result = Masks[radius - 1];
++	if (result[0].isNull()
++		|| result[0].devicePixelRatio() != style::DevicePixelRatio()) {
++		result = CornersMask(radius);
++	}
++	return result;
++}
++
+ std::array<QImage, 4> PrepareCorners(
+ 		int radius,
+ 		const style::color &color) {
+-	auto result = CornersMask(radius);
++	auto result = CachedCornersMask(radius);
+ 	for (auto &image : result) {
+ 		style::colorizeImage(image, color->c, &image);
+ 	}
+diff --git a/ui/rhi/rhi_layer.cpp b/ui/rhi/rhi_layer.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e00491b2016c664b767e0a77b7dfc9caa11a359
+--- /dev/null
++++ b/ui/rhi/rhi_layer.cpp
+@@ -0,0 +1,751 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "ui/rhi/rhi_layer.h"
++
++#include "ui/gl/gl_detection.h"
++#include "ui/rhi/rhi_shader.h"
++
++#include <QtGui/QBackingStore>
++#include <QtGui/QPainter>
++#include <QtGui/QPaintEngine>
++#include <crl/crl_on_main.h>
++
++#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0) && !defined DESKTOP_APP_DISABLE_PRIVATE_QT_API
++#include <qpa/qplatformbackingstore.h>
++#endif // Qt >= 6.7 && !DESKTOP_APP_DISABLE_PRIVATE_QT_API
++
++#ifdef QT_COMPOSITED_LAYERS
++#include <rhi/qrhi.h>
++
++QT_BEGIN_NAMESPACE
++Q_WIDGETS_EXPORT void qt_widget_set_composited_layer(
++	QWidget *widget,
++	QPlatformCompositedLayer *layer);
++Q_WIDGETS_EXPORT void qt_widget_set_content_shown_by(
++	QWidget *content,
++	QWidget *layer);
++Q_WIDGETS_EXPORT void qt_widget_paint_content(
++	QWidget *content,
++	QImage *image,
++	const QRect &rect);
++QT_END_NAMESPACE
++#endif // QT_COMPOSITED_LAYERS
++
++namespace Ui::Rhi {
++
++#ifdef QT_COMPOSITED_LAYERS
++
++namespace {
++
++struct Vertex {
++	float position[2];
++	float texture[2];
++	float color[4];
++};
++
++constexpr auto kVerticesInQuad = 6;
++
++void DrawQuad(
++		not_null<QRhiCommandBuffer*> cb,
++		not_null<QRhiGraphicsPipeline*> pipeline,
++		not_null<QRhiShaderResourceBindings*> bindings,
++		not_null<QRhiBuffer*> vertices,
++		quint32 offset,
++		QSize target) {
++	cb->setGraphicsPipeline(pipeline);
++	cb->setViewport({
++		0,
++		0,
++		float(target.width()),
++		float(target.height()),
++	});
++	cb->setShaderResources(bindings);
++	const auto input = QRhiCommandBuffer::VertexInput(vertices, offset);
++	cb->setVertexInput(0, 1, &input);
++	cb->draw(kVerticesInQuad);
++}
++
++} // namespace
++
++class Snapshot::Private final {
++public:
++	Private(QRhi *rhi, std::shared_ptr<QRhiTexture> texture)
++	: _rhi(rhi)
++	, _texture(std::move(texture))
++	, _size(_texture->pixelSize()) {
++		_rhi->addCleanupCallback(this, [=](QRhi*) {
++			_texture = nullptr;
++			_rhi = nullptr;
++		});
++	}
++	~Private() {
++		if (_rhi) {
++			_rhi->removeCleanupCallback(this);
++		}
++	}
++
++	[[nodiscard]] QRhiTexture *texture(QRhi *rhi) const {
++		return (_rhi == rhi) ? _texture.get() : nullptr;
++	}
++	[[nodiscard]] QSize size() const {
++		return _size;
++	}
++	[[nodiscard]] bool lost() const {
++		return !_texture;
++	}
++
++private:
++	QRhi *_rhi = nullptr;
++	std::shared_ptr<QRhiTexture> _texture;
++	const QSize _size;
++
++};
++
++class Layer::Private final : public QPlatformCompositedLayer {
++public:
++	explicit Private(not_null<Layer*> widget);
++	~Private();
++
++	void resetTexture(int index, QSize size);
++	void upload(int index, QPoint to, QImage image);
++	void showSnapshot(int index, std::shared_ptr<Snapshot> snapshot);
++
++	Fn<void(QPainter&)> holes;
++	Fn<void(const QRegion&)> dirty;
++	Fn<void()> whole;
++	std::vector<LayerQuad> quads;
++	int generation = 0;
++
++private:
++	struct Texture {
++		QSize size;
++		std::shared_ptr<Snapshot> snapshot;
++		std::shared_ptr<QRhiTexture> texture;
++		std::shared_ptr<QRhiShaderResourceBindings> bindings;
++		std::vector<std::pair<QPoint, QImage>> uploads;
++	};
++	struct Draw {
++		int texture = 0;
++		bool blend = false;
++	};
++	class LastFrame;
++
++	void prepare(
++		QRhi *rhi,
++		QRhiRenderPassDescriptor *renderPass,
++		QRhiResourceUpdateBatch *updates,
++		const QSize &target,
++		const QRect &geometry,
++		const QRect &clip) override;
++	void draw(QRhiCommandBuffer *cb) override;
++	void punch(QPainter *painter, const QRect &rect) override;
++	void contentDirty(const QRegion &region) override;
++#ifdef QT_COMPOSITION_COPY
++	std::shared_ptr<QPlatformCompositedLayer> lastFrame() const override;
++#endif // QT_COMPOSITION_COPY
++
++	void release();
++	[[nodiscard]] bool ensureCreated(
++		QRhi *rhi,
++		QRhiRenderPassDescriptor *renderPass);
++	[[nodiscard]] bool ensureTexture(Texture &texture);
++	[[nodiscard]] bool createBindings(Texture &entry, QRhiTexture *texture);
++	[[nodiscard]] std::unique_ptr<QRhiGraphicsPipeline> createPipeline(
++		QRhiRenderPassDescriptor *renderPass,
++		bool blend);
++	void applyUploads(Texture &texture, QRhiResourceUpdateBatch *updates);
++
++	const not_null<Layer*> _widget;
++	QRhi *_rhi = nullptr;
++	std::shared_ptr<QRhiSampler> _sampler;
++	std::unique_ptr<QRhiBuffer> _vertices;
++	std::shared_ptr<QRhiGraphicsPipeline> _opaque;
++	std::shared_ptr<QRhiGraphicsPipeline> _blended;
++	Texture _white;
++	std::vector<Texture> _textures;
++	std::vector<Vertex> _data;
++	std::vector<Draw> _draws;
++	QSize _target;
++
++};
++
++#ifdef QT_COMPOSITION_COPY
++class Layer::Private::LastFrame final : public QPlatformCompositedLayer {
++public:
++	explicit LastFrame(const Private &layer)
++	: _sampler(layer._sampler)
++	, _data(layer._data)
++	, _target(layer._target) {
++		_parts.reserve(layer._draws.size());
++		for (const auto &draw : layer._draws) {
++			const auto &entry = (draw.texture < 0)
++				? layer._white
++				: layer._textures[draw.texture];
++			_parts.push_back({
++				.pipeline = draw.blend ? layer._blended : layer._opaque,
++				.bindings = entry.bindings,
++				.texture = entry.texture,
++				.snapshot = entry.snapshot,
++			});
++		}
++	}
++
++	void prepare(
++			QRhi *rhi,
++			QRhiRenderPassDescriptor *renderPass,
++			QRhiResourceUpdateBatch *updates,
++			const QSize &target,
++			const QRect &geometry,
++			const QRect &clip) override {
++		const auto bytes = quint32(_data.size() * sizeof(Vertex));
++		if (!bytes) {
++			return;
++		}
++		_vertices.reset(rhi->newBuffer(
++			QRhiBuffer::Immutable,
++			QRhiBuffer::VertexBuffer,
++			bytes));
++		if (_vertices->create()) {
++			updates->uploadStaticBuffer(_vertices.get(), _data.data());
++		} else {
++			_vertices = nullptr;
++		}
++	}
++	void draw(QRhiCommandBuffer *cb) override {
++		if (!_vertices) {
++			return;
++		}
++		auto offset = quint32(0);
++		for (const auto &part : _parts) {
++			DrawQuad(
++				cb,
++				part.pipeline.get(),
++				part.bindings.get(),
++				_vertices.get(),
++				std::exchange(
++					offset,
++					quint32(offset + kVerticesInQuad * sizeof(Vertex))),
++				_target);
++		}
++	}
++
++private:
++	struct Part {
++		std::shared_ptr<QRhiGraphicsPipeline> pipeline;
++		std::shared_ptr<QRhiShaderResourceBindings> bindings;
++		std::shared_ptr<QRhiTexture> texture;
++		std::shared_ptr<Snapshot> snapshot;
++	};
++
++	const std::shared_ptr<QRhiSampler> _sampler;
++	const std::vector<Vertex> _data;
++	const QSize _target;
++	std::vector<Part> _parts;
++	std::unique_ptr<QRhiBuffer> _vertices;
++
++};
++
++std::shared_ptr<QPlatformCompositedLayer> Layer::Private::lastFrame() const {
++	const auto dropped = [&](const Draw &draw) {
++		return (draw.texture >= int(_textures.size()))
++			|| (draw.texture >= 0 && !_textures[draw.texture].bindings);
++	};
++	if (ranges::any_of(_draws, dropped)) {
++		return nullptr;
++	}
++	return std::make_shared<LastFrame>(*this);
++}
++#endif // QT_COMPOSITION_COPY
++
++Layer::Private::Private(not_null<Layer*> widget) : _widget(widget) {
++	_white.size = QSize(1, 1);
++}
++
++Layer::Private::~Private() {
++	if (_rhi) {
++		_rhi->removeCleanupCallback(this);
++	}
++}
++
++void Layer::Private::release() {
++	_draws.clear();
++	_opaque = nullptr;
++	_blended = nullptr;
++	_vertices = nullptr;
++	_white.bindings = nullptr;
++	_white.texture = nullptr;
++	for (auto &entry : _textures) {
++		entry.bindings = nullptr;
++		entry.texture = nullptr;
++	}
++	_sampler = nullptr;
++	_rhi = nullptr;
++	++generation;
++	crl::on_main(_widget, [widget = _widget] { widget->update(); });
++}
++
++void Layer::Private::resetTexture(int index, QSize size) {
++	if (int(_textures.size()) <= index) {
++		_textures.resize(index + 1);
++	}
++	auto &entry = _textures[index];
++	if (entry.size != size || entry.snapshot) {
++		entry = Texture{ .size = size };
++	}
++	entry.uploads.clear();
++}
++
++void Layer::Private::showSnapshot(
++		int index,
++		std::shared_ptr<Snapshot> snapshot) {
++	resetTexture(index, QSize());
++	_textures[index].size = snapshot->size();
++	_textures[index].snapshot = std::move(snapshot);
++}
++
++void Layer::Private::upload(int index, QPoint to, QImage image) {
++	Expects(index >= 0 && index < _textures.size());
++
++	_textures[index].uploads.emplace_back(to, std::move(image));
++}
++
++std::unique_ptr<QRhiGraphicsPipeline> Layer::Private::createPipeline(
++		QRhiRenderPassDescriptor *renderPass,
++		bool blend) {
++	auto result = std::unique_ptr<QRhiGraphicsPipeline>(
++		_rhi->newGraphicsPipeline());
++	auto target = QRhiGraphicsPipeline::TargetBlend();
++	target.enable = blend;
++	target.srcColor = target.srcAlpha = QRhiGraphicsPipeline::One;
++	target.dstColor = target.dstAlpha = QRhiGraphicsPipeline::OneMinusSrcAlpha;
++	result->setTargetBlends({ target });
++	result->setShaderStages({
++		{
++			QRhiShaderStage::Vertex,
++			ShaderFromFile(u":/shaders/layer.vert.qsb"_q),
++		},
++		{
++			QRhiShaderStage::Fragment,
++			ShaderFromFile(u":/shaders/layer.frag.qsb"_q),
++		},
++	});
++	auto layout = QRhiVertexInputLayout();
++	layout.setBindings({ { sizeof(Vertex) } });
++	layout.setAttributes({
++		{
++			0,
++			0,
++			QRhiVertexInputAttribute::Float2,
++			offsetof(Vertex, position),
++		},
++		{
++			0,
++			1,
++			QRhiVertexInputAttribute::Float2,
++			offsetof(Vertex, texture),
++		},
++		{
++			0,
++			2,
++			QRhiVertexInputAttribute::Float4,
++			offsetof(Vertex, color),
++		},
++	});
++	result->setVertexInputLayout(layout);
++	result->setShaderResourceBindings(_white.bindings.get());
++	result->setRenderPassDescriptor(renderPass);
++	return result->create() ? std::move(result) : nullptr;
++}
++
++bool Layer::Private::ensureTexture(Texture &entry) {
++	if (entry.snapshot) {
++		const auto texture = entry.snapshot->_private->texture(_rhi);
++		return texture && (entry.bindings || createBindings(entry, texture));
++	} else if (entry.texture) {
++		return true;
++	} else if (entry.size.isEmpty()) {
++		return false;
++	}
++	entry.texture.reset(_rhi->newTexture(QRhiTexture::BGRA8, entry.size));
++	if (!entry.texture->create()
++		|| !createBindings(entry, entry.texture.get())) {
++		entry.texture = nullptr;
++		return false;
++	}
++	return true;
++}
++
++bool Layer::Private::createBindings(Texture &entry, QRhiTexture *texture) {
++	entry.bindings.reset(_rhi->newShaderResourceBindings());
++	entry.bindings->setBindings({
++		QRhiShaderResourceBinding::sampledTexture(
++			0,
++			QRhiShaderResourceBinding::FragmentStage,
++			texture,
++			_sampler.get()),
++	});
++	if (!entry.bindings->create()) {
++		entry.bindings = nullptr;
++		return false;
++	}
++	return true;
++}
++
++bool Layer::Private::ensureCreated(
++		QRhi *rhi,
++		QRhiRenderPassDescriptor *renderPass) {
++	if (_rhi != rhi) {
++		if (_rhi) {
++			_rhi->removeCleanupCallback(this);
++			release();
++		}
++		_rhi = rhi;
++		_rhi->addCleanupCallback(this, [=](QRhi*) { release(); });
++	}
++	if (_blended) {
++		return true;
++	}
++	if (!_sampler) {
++		_sampler.reset(rhi->newSampler(
++			QRhiSampler::Linear,
++			QRhiSampler::Linear,
++			QRhiSampler::None,
++			QRhiSampler::ClampToEdge,
++			QRhiSampler::Repeat));
++		if (!_sampler->create()) {
++			_sampler = nullptr;
++			return false;
++		}
++	}
++	if (!ensureTexture(_white)) {
++		return false;
++	}
++	auto white = QImage(1, 1, QImage::Format_ARGB32_Premultiplied);
++	white.fill(Qt::white);
++	_white.uploads.clear();
++	_white.uploads.emplace_back(QPoint(), std::move(white));
++	_opaque = createPipeline(renderPass, false);
++	if (_opaque) {
++		_blended = createPipeline(renderPass, true);
++	}
++	return (_blended != nullptr);
++}
++
++void Layer::Private::applyUploads(
++		Texture &entry,
++		QRhiResourceUpdateBatch *updates) {
++	for (auto &[to, image] : base::take(entry.uploads)) {
++		auto description = QRhiTextureSubresourceUploadDescription(image);
++		description.setDestinationTopLeft(to);
++		updates->uploadTexture(
++			entry.texture.get(),
++			QRhiTextureUploadDescription({ 0, 0, description }));
++	}
++}
++
++void Layer::Private::prepare(
++		QRhi *rhi,
++		QRhiRenderPassDescriptor *renderPass,
++		QRhiResourceUpdateBatch *updates,
++		const QSize &target,
++		const QRect &geometry,
++		const QRect &clip) {
++	_draws.clear();
++	_data.clear();
++	_target = target;
++	if (!ensureCreated(rhi, renderPass)) {
++		return;
++	}
++	applyUploads(_white, updates);
++	for (auto &entry : _textures) {
++		if (!entry.uploads.empty() && ensureTexture(entry)) {
++			applyUploads(entry, updates);
++		}
++	}
++	const auto up = rhi->isYUpInNDC();
++	const auto limits = QRectF(clip);
++	for (const auto &quad : quads) {
++		auto &entry = (quad.texture < 0) ? _white : _textures[quad.texture];
++		const auto full = quad.to.translated(geometry.topLeft());
++		const auto to = full.intersected(limits);
++		const auto ready = entry.snapshot
++			? ensureTexture(entry)
++			: (entry.texture != nullptr);
++		if (!ready || to.isEmpty()) {
++			continue;
++		}
++		const auto flip = entry.snapshot && rhi->isYUpInFramebuffer();
++		const auto scale = QPointF(
++			quad.from.width() / full.width(),
++			quad.from.height() / full.height());
++		const auto from = QRectF(
++			quad.from.x() + (to.x() - full.x()) * scale.x(),
++			quad.from.y() + (to.y() - full.y()) * scale.y(),
++			to.width() * scale.x(),
++			to.height() * scale.y());
++		const auto alpha = float(quad.color.alphaF());
++		const auto vertex = [&](float64 x, float64 y, float64 u, float64 v) {
++			const auto top = 1. - 2. * y / target.height();
++			_data.push_back({
++				.position = {
++					float(2. * x / target.width() - 1.),
++					float(up ? top : -top),
++				},
++				.texture = {
++					float(u / entry.size.width()),
++					float(flip
++						? (1. - v / entry.size.height())
++						: (v / entry.size.height())),
++				},
++				.color = {
++					float(quad.color.redF()) * alpha,
++					float(quad.color.greenF()) * alpha,
++					float(quad.color.blueF()) * alpha,
++					alpha,
++				},
++			});
++		};
++		const auto topLeft = [&] {
++			vertex(to.left(), to.top(), from.left(), from.top());
++		};
++		const auto topRight = [&] {
++			vertex(to.right(), to.top(), from.right(), from.top());
++		};
++		const auto bottomLeft = [&] {
++			vertex(to.left(), to.bottom(), from.left(), from.bottom());
++		};
++		topLeft();
++		topRight();
++		bottomLeft();
++		bottomLeft();
++		topRight();
++		vertex(to.right(), to.bottom(), from.right(), from.bottom());
++		_draws.push_back({ .texture = quad.texture, .blend = quad.blend });
++	}
++	const auto bytes = quint32(_data.size() * sizeof(Vertex));
++	if (!bytes) {
++		return;
++	} else if (!_vertices || _vertices->size() < bytes) {
++		_vertices.reset(rhi->newBuffer(
++			QRhiBuffer::Dynamic,
++			QRhiBuffer::VertexBuffer,
++			bytes));
++		if (!_vertices->create()) {
++			_vertices = nullptr;
++			_draws.clear();
++			return;
++		}
++	}
++	updates->updateDynamicBuffer(_vertices.get(), 0, bytes, _data.data());
++}
++
++void Layer::Private::draw(QRhiCommandBuffer *cb) {
++	if (_draws.empty()) {
++		return;
++	}
++	auto offset = quint32(0);
++	for (const auto &draw : _draws) {
++		DrawQuad(
++			cb,
++			draw.blend ? _blended.get() : _opaque.get(),
++			((draw.texture < 0)
++				? _white.bindings.get()
++				: _textures[draw.texture].bindings.get()),
++			_vertices.get(),
++			offset,
++			_target);
++		offset += kVerticesInQuad * sizeof(Vertex);
++	}
++}
++
++void Layer::Private::punch(QPainter *painter, const QRect &rect) {
++	if (whole) {
++		const auto area = [](const QRect &rect) {
++			return int64(rect.width()) * rect.height();
++		};
++		auto repainted = int64();
++		const auto full = painter->deviceTransform().mapRect(rect);
++		for (const auto &part : painter->paintEngine()->systemClip()) {
++			repainted += area(part.intersected(full));
++		}
++		if (repainted * 4 >= area(full) * 3) {
++			whole();
++		}
++	}
++	if (holes) {
++		holes(*painter);
++	} else {
++		QPlatformCompositedLayer::punch(painter, rect);
++	}
++}
++
++void Layer::Private::contentDirty(const QRegion &region) {
++	if (dirty) {
++		dirty(region);
++	}
++}
++
++bool Layer::Available() {
++	return GL::WidgetsRhiSupported();
++}
++
++std::shared_ptr<Snapshot> Snapshot::Take(
++		not_null<QWidget*> window,
++		Layer *except) {
++#ifdef QT_COMPOSITION_COPY
++	const auto store = window->backingStore();
++	const auto handle = store ? store->handle() : nullptr;
++	const auto rhi = handle ? handle->rhi(window->windowHandle()) : nullptr;
++	auto texture = rhi
++		? handle->copyComposition(
++			window->windowHandle(),
++			except ? except->_private.get() : nullptr)
++		: nullptr;
++	return texture
++		? std::shared_ptr<Snapshot>(new Snapshot(
++			std::make_unique<Private>(rhi, std::move(texture))))
++		: nullptr;
++#else // QT_COMPOSITION_COPY
++	return nullptr;
++#endif // QT_COMPOSITION_COPY
++}
++
++#else // QT_COMPOSITED_LAYERS
++
++class Snapshot::Private final {
++public:
++	[[nodiscard]] QSize size() const {
++		return QSize();
++	}
++	[[nodiscard]] bool lost() const {
++		return true;
++	}
++
++};
++
++std::shared_ptr<Snapshot> Snapshot::Take(
++		not_null<QWidget*> window,
++		Layer *except) {
++	return nullptr;
++}
++
++class Layer::Private final {
++public:
++	explicit Private(not_null<Layer*> widget) {
++	}
++
++	void resetTexture(int index, QSize size) {
++	}
++	void upload(int index, QPoint to, QImage image) {
++	}
++	void showSnapshot(int index, std::shared_ptr<Snapshot> snapshot) {
++	}
++
++	Fn<void(QPainter&)> holes;
++	Fn<void(const QRegion&)> dirty;
++	Fn<void()> whole;
++	std::vector<LayerQuad> quads;
++	int generation = 0;
++
++};
++
++bool Layer::Available() {
++	return false;
++}
++
++#endif // QT_COMPOSITED_LAYERS
++
++Snapshot::Snapshot(std::unique_ptr<Private> &&data)
++: _private(std::move(data)) {
++}
++
++Snapshot::~Snapshot() = default;
++
++QSize Snapshot::size() const {
++	return _private->size();
++}
++
++bool Snapshot::lost() const {
++	return _private->lost();
++}
++
++Layer::Layer(QWidget *parent, Fn<void()> render)
++: RpWidget(parent)
++, _render(std::move(render))
++, _private(std::make_unique<Private>(this)) {
++	setAttribute(Qt::WA_TransparentForMouseEvents);
++#ifdef QT_COMPOSITED_LAYERS
++	qt_widget_set_composited_layer(this, _private.get());
++#endif // QT_COMPOSITED_LAYERS
++}
++
++Layer::~Layer() {
++	showContentOf(nullptr, nullptr);
++#ifdef QT_COMPOSITED_LAYERS
++	qt_widget_set_composited_layer(this, nullptr);
++#endif // QT_COMPOSITED_LAYERS
++}
++
++void Layer::PaintContent(
++		not_null<QWidget*> content,
++		QImage &image,
++		QRect rect) {
++#ifdef QT_COMPOSITED_LAYERS
++	qt_widget_paint_content(content, &image, rect);
++#endif // QT_COMPOSITED_LAYERS
++}
++
++void Layer::setPunch(Fn<void(QPainter&)> punch) {
++	_private->holes = std::move(punch);
++}
++
++void Layer::setWholeRepaint(Fn<void()> requested) {
++	_private->whole = std::move(requested);
++}
++
++void Layer::showContentOf(
++		QWidget *content,
++		Fn<void(const QRegion&)> dirty) {
++	_private->dirty = std::move(dirty);
++#ifdef QT_COMPOSITED_LAYERS
++	if (_content) {
++		qt_widget_set_content_shown_by(_content, nullptr);
++	}
++	if (content) {
++		qt_widget_set_content_shown_by(content, this);
++	}
++#endif // QT_COMPOSITED_LAYERS
++	_content = content;
++}
++
++void Layer::resetTexture(int index, QSize size) {
++	_private->resetTexture(index, size);
++}
++
++void Layer::upload(int index, QPoint to, QImage image) {
++	_private->upload(index, to, std::move(image));
++}
++
++void Layer::showSnapshot(int index, std::shared_ptr<Snapshot> snapshot) {
++	_private->showSnapshot(index, std::move(snapshot));
++}
++
++void Layer::setQuads(std::vector<LayerQuad> quads) {
++	_private->quads = std::move(quads);
++}
++
++int Layer::generation() const {
++	return _private->generation;
++}
++
++void Layer::paintEvent(QPaintEvent *e) {
++	if (_render) {
++		_render();
++	}
++}
++
++} // namespace Ui::Rhi
+diff --git a/ui/rhi/rhi_layer.h b/ui/rhi/rhi_layer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e66d94695beca3865745e37316e099944e32e6e0
+--- /dev/null
++++ b/ui/rhi/rhi_layer.h
+@@ -0,0 +1,79 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "ui/rp_widget.h"
++
++namespace Ui::Rhi {
++
++struct LayerQuad {
++	int texture = -1;
++	QRectF to;
++	QRectF from;
++	QColor color = QColor(255, 255, 255);
++	bool blend = true;
++};
++
++class Layer;
++
++class Snapshot final {
++public:
++	[[nodiscard]] static std::shared_ptr<Snapshot> Take(
++		not_null<QWidget*> window,
++		Layer *except = nullptr);
++	~Snapshot();
++
++	[[nodiscard]] QSize size() const;
++	[[nodiscard]] bool lost() const;
++
++private:
++	friend class Layer;
++	class Private;
++
++	explicit Snapshot(std::unique_ptr<Private> &&data);
++
++	const std::unique_ptr<Private> _private;
++
++};
++
++class Layer final : public RpWidget {
++public:
++	[[nodiscard]] static bool Available();
++
++	Layer(QWidget *parent, Fn<void()> render);
++	~Layer();
++
++	static void PaintContent(
++		not_null<QWidget*> content,
++		QImage &image,
++		QRect rect);
++
++	void setPunch(Fn<void(QPainter&)> punch);
++	void setWholeRepaint(Fn<void()> requested);
++	void showContentOf(QWidget *content, Fn<void(const QRegion&)> dirty);
++
++	void resetTexture(int index, QSize size);
++	void upload(int index, QPoint to, QImage image);
++	void showSnapshot(int index, std::shared_ptr<Snapshot> snapshot);
++	void setQuads(std::vector<LayerQuad> quads);
++
++	[[nodiscard]] int generation() const;
++
++protected:
++	void paintEvent(QPaintEvent *e) override;
++
++private:
++	friend class Snapshot;
++	class Private;
++
++	const Fn<void()> _render;
++	QPointer<QWidget> _content;
++	const std::unique_ptr<Private> _private;
++
++};
++
++} // namespace Ui::Rhi
+diff --git a/ui/style/style_core_icon.cpp b/ui/style/style_core_icon.cpp
+index c1792daea60fc80781f140a7f3cf77e4e84d3ed5..8a0ebc7036f53249b21d5491dea8c77aecb48acd 100644
+--- a/ui/style/style_core_icon.cpp
++++ b/ui/style/style_core_icon.cpp
+@@ -10,6 +10,7 @@
+ #include "ui/style/style_core.h"
+ #include "ui/painter.h"
+ #include "base/basic_types.h"
++#include "crl/crl_async.h"
+ 
+ #include <QtCore/QMutex>
+ #include <QtGui/QPainter>
+@@ -535,5 +536,35 @@ void DestroyIcons() {
+ 	IconMasks.clear();
+ }
+ 
++void PreloadIcons(const std::vector<const Icon*> &icons) {
++	auto masks = std::vector<const IconMask*>();
++	masks.reserve(icons.size());
++	for (const auto &icon : icons) {
++		if (const auto data = icon->data()) {
++			for (const auto &part : data->parts()) {
++				if (readGeneratedSize(part.mask(), Scale()).isEmpty()) {
++					masks.push_back(part.mask());
++				}
++			}
++		}
++	}
++	crl::async([scale = Scale(), masks = std::move(masks)] {
++		for (const auto &mask : masks) {
++			{
++				QMutexLocker lock(&IconMasksMutex);
++				if (IconMasks.contains(mask)) {
++					continue;
++				}
++			}
++			auto image = CreateIconMask(mask, scale);
++			QMutexLocker lock(&IconMasksMutex);
++			if (scale != Scale()) {
++				return;
++			}
++			IconMasks.emplace(mask, std::move(image));
++		}
++	});
++}
++
+ } // namespace internal
+ } // namespace style
+diff --git a/ui/style/style_core_icon.h b/ui/style/style_core_icon.h
+index 8c2edc150a2287396c49730b8adc8de3f7362729..07de9f24ea282d0b90b8f1d561a35d0c6f38a1d4 100644
+--- a/ui/style/style_core_icon.h
++++ b/ui/style/style_core_icon.h
+@@ -88,6 +88,10 @@ public:
+ 		int scale,
+ 		bool ignoreDpr) const;
+ 
++	[[nodiscard]] const IconMask *mask() const {
++		return _mask;
++	}
++
+ 	~MonoIcon() {
+ 	}
+ 
+@@ -171,6 +175,10 @@ public:
+ 	int width() const;
+ 	int height() const;
+ 
++	[[nodiscard]] const std::vector<MonoIcon> &parts() const {
++		return _parts;
++	}
++
+ private:
+ 	void created();
+ 
+@@ -229,6 +237,9 @@ public:
+ 	bool empty() const {
+ 		return _data->empty();
+ 	}
++	[[nodiscard]] const IconData *data() const {
++		return _data;
++	}
+ 	void reset() const {
+ 		if (_data) {
+ 			_data->reset();
+@@ -395,6 +406,7 @@ private:
+ 
+ void ResetIcons();
+ void DestroyIcons();
++void PreloadIcons(const std::vector<const Icon*> &icons);
+ 
+ } // namespace internal
+ } // namespace style
+diff --git a/ui/text/text_shaped_lines.cpp b/ui/text/text_shaped_lines.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..129d46ba4b2ab02d204744bec6c414afe7d44a2f
+--- /dev/null
++++ b/ui/text/text_shaped_lines.cpp
+@@ -0,0 +1,150 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "ui/text/text_shaped_lines.h"
++
++#include "ui/text/text_shaper.h"
++
++#include <QtCore/QThread>
++#include <private/qfont_p.h>
++
++#include <list>
++#include <unordered_map>
++
++namespace Ui::Text {
++namespace {
++
++constexpr auto kMaxBytes = 1024 * 1024;
++constexpr auto kMaxLineBytes = 64 * 1024;
++
++struct Entry {
++	std::vector<char16_t> key;
++	std::shared_ptr<const ShapedLine> line;
++	size_t hash = 0;
++	int bytes = 0;
++};
++
++struct Cache {
++	std::list<Entry> list;
++	std::unordered_map<size_t, std::list<Entry>::iterator> map;
++	int bytes = 0;
++
++	void remove(std::list<Entry>::iterator i) {
++		bytes -= i->bytes;
++		map.erase(i->hash);
++		list.erase(i);
++	}
++};
++
++[[nodiscard]] Cache &Lines() {
++	static auto Result = Cache();
++	return Result;
++}
++
++[[nodiscard]] size_t KeyHash(const ShapedLineKey &key) {
++	return qHashBits(key.constData(), key.size() * sizeof(char16_t));
++}
++
++[[nodiscard]] int CountBytes(
++		const ShapedLineKey &key,
++		const ShapedLine &line) {
++	return int(sizeof(Entry)
++		+ sizeof(ShapedLine)
++		+ 8 * sizeof(void*)
++		+ key.size() * sizeof(char16_t)
++		+ line.positions.size() * sizeof(int)
++		+ line.parts.size() * sizeof(ShapedLine::Part)
++		+ line.visualOrder.size() * sizeof(int)
++		+ line.logClusters.size() * sizeof(unsigned short)
++		+ line.glyphsData.size());
++}
++
++} // namespace
++
++QGlyphLayout ShapedLine::glyphs(const QScriptItem &item) const {
++	return QGlyphLayout(
++		const_cast<char*>(glyphsData.data()),
++		glyphsCount
++	).mid(item.glyph_data_offset, item.num_glyphs);
++}
++
++bool ShapedLine::valid() const {
++	return ranges::all_of(parts, [](const Part &part) {
++		return !part.engine
++			|| (FontEngineFor(part.font->f, part.item) == part.engine.data());
++	});
++}
++
++bool OnlyLeftToRight(const QChar *text, int length) {
++	const auto from = reinterpret_cast<const char16_t*>(text);
++	const auto till = from + length;
++	auto high = false;
++	for (auto i = from; i != till; ++i) {
++		high |= (*i >= 0x0590);
++	}
++	return !high || std::all_of(from, till, [](char16_t ch) {
++		return (ch < 0x0590)
++			|| (ch >= 0x0900 && ch < 0x200E)
++			|| (ch >= 0x2010 && ch < 0x202A)
++			|| (ch >= 0x202F && ch < 0x2066)
++			|| (ch >= 0x2070 && ch < 0xD802)
++			|| (ch >= 0xD804 && ch < 0xD83A)
++			|| (ch >= 0xD83C && ch < 0xFB1D)
++			|| (ch >= 0xFE00 && ch < 0xFE70);
++	});
++}
++
++QFontEngine *FontEngineFor(const QFont &font, const QScriptItem &item) {
++	return QFontPrivate::get(font)->engineForScript(item.analysis.script);
++}
++
++std::shared_ptr<const ShapedLine> FindShapedLine(const ShapedLineKey &key) {
++	if (!QThread::isMainThread()) {
++		return nullptr;
++	}
++	auto &cache = Lines();
++	const auto i = cache.map.find(KeyHash(key));
++	if (i == end(cache.map)
++		|| !ranges::equal(i->second->key, key)) {
++		return nullptr;
++	} else if (!i->second->line->valid()) {
++		cache.remove(i->second);
++		return nullptr;
++	}
++	cache.list.splice(begin(cache.list), cache.list, i->second);
++	return i->second->line;
++}
++
++void RememberShapedLine(
++		const ShapedLineKey &key,
++		std::shared_ptr<const ShapedLine> line) {
++	const auto bytes = CountBytes(key, *line);
++	if (bytes > kMaxLineBytes || !QThread::isMainThread()) {
++		return;
++	}
++	auto &cache = Lines();
++	const auto hash = KeyHash(key);
++	if (const auto i = cache.map.find(hash); i != end(cache.map)) {
++		cache.remove(i->second);
++	}
++	cache.list.push_front({
++		.key = { key.begin(), key.end() },
++		.line = std::move(line),
++		.hash = hash,
++		.bytes = bytes,
++	});
++	cache.map.emplace(hash, begin(cache.list));
++	cache.bytes += bytes;
++	while (cache.bytes > kMaxBytes) {
++		cache.remove(std::prev(end(cache.list)));
++	}
++}
++
++void ClearShapedLines() {
++	Lines() = Cache();
++}
++
++} // namespace Ui::Text
+diff --git a/ui/text/text_shaped_lines.h b/ui/text/text_shaped_lines.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea23ec7d53f3a7b1e5435828ae0579d5ad8394cd
+--- /dev/null
++++ b/ui/text/text_shaped_lines.h
+@@ -0,0 +1,51 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "ui/style/style_core.h"
++
++#include <private/qfontengine_p.h>
++#include <private/qtextengine_p.h>
++
++namespace Ui::Text {
++
++using ShapedLineKey = QVarLengthArray<char16_t, 512>;
++
++struct ShapedLine {
++	struct Part {
++		QScriptItem item;
++		int length = 0;
++		int blockIndex = 0;
++		style::font font;
++		QExplicitlySharedDataPointer<QFontEngine> engine;
++	};
++
++	std::vector<int> positions;
++	std::vector<Part> parts;
++	std::vector<int> visualOrder;
++	std::vector<unsigned short> logClusters;
++	std::vector<char> glyphsData;
++	int glyphsCount = 0;
++	int first = 0;
++
++	[[nodiscard]] QGlyphLayout glyphs(const QScriptItem &item) const;
++	[[nodiscard]] bool valid() const;
++};
++
++[[nodiscard]] bool OnlyLeftToRight(const QChar *text, int length);
++
++[[nodiscard]] QFontEngine *FontEngineFor(
++	const QFont &font,
++	const QScriptItem &item);
++
++[[nodiscard]] std::shared_ptr<const ShapedLine> FindShapedLine(
++	const ShapedLineKey &key);
++void RememberShapedLine(
++	const ShapedLineKey &key,
++	std::shared_ptr<const ShapedLine> line);
++
++} // namespace Ui::Text
+diff --git a/ui/text/text_shaper.h b/ui/text/text_shaper.h
+index 96d15c42f8ba6b95883573bba9105d463d25e703..69c869fef8f452e1b56c963823f5bbfd04a8c286 100644
+--- a/ui/text/text_shaper.h
++++ b/ui/text/text_shaper.h
+@@ -230,6 +230,8 @@ private:
+ 
+ };
+ 
++void ClearShapedLines();
++
+ // What Qt loads a font of the library from, or empty if it should not
+ [[nodiscard]] QString FontPath(const QString &path);
+ 
+diff --git a/ui/text/text_shaper_pango.cpp b/ui/text/text_shaper_pango.cpp
+index e77043061877379d2d81d2f4c4b5d30034cb0f23..afc653a560a3f4f7d5e7a22d8c495c05d404c455 100644
+--- a/ui/text/text_shaper_pango.cpp
++++ b/ui/text/text_shaper_pango.cpp
+@@ -2575,6 +2575,9 @@ void ShapedItem::draw(
+ // WHY: a path in the resources would reach fontconfig through Qt, and Pango,
+ // unable to open it, may still prefer it to the file given to a map: it reads
+ // the order of a face from FC_SPACING, not FC_ORDER (pangofc-fontmap.c).
++void ClearShapedLines() {
++}
++
+ QString FontPath(const QString &path) {
+ 	const auto directory = Ui::Integration::Instance().fontsCacheFolder();
+ 	if (directory.isEmpty()) {
+diff --git a/ui/text/text_shaper_qt.cpp b/ui/text/text_shaper_qt.cpp
+index 3cd48ad48e63681af0c5163a222c34ee4175f740..5739a6abed6fb51a8176666d97aabb70344e779d 100644
+--- a/ui/text/text_shaper_qt.cpp
++++ b/ui/text/text_shaper_qt.cpp
+@@ -8,11 +8,14 @@
+ 
+ #include "ui/text/text_block.h"
+ #include "ui/text/text_bidi_algorithm.h"
++#include "ui/text/text_shaped_lines.h"
+ #include "ui/text/text_stack_engine.h"
++#include "styles/style_basic.h"
+ 
+ #include <private/qfontengine_p.h>
+ 
+ #include <new>
++#include <optional>
+ #include <type_traits>
+ 
+ namespace Ui::Text {
+@@ -75,7 +78,7 @@ void InitTextItemWithScriptItem(QTextItemInt &ti, const QScriptItem &si) {
+ // is shaped and its attributes are computed, which is all that moves the
+ // memory of the engine - and the glyphs with it.
+ struct ItemView {
+-	QTextEngine *engine = nullptr;
++	const QChar *chars = nullptr;
+ 	const QScriptItem *si = nullptr;
+ 
+ 	// Both are shifted so that index zero is the first character of the item.
+@@ -96,8 +99,20 @@ struct ItemView {
+ constexpr auto kInlineAnalysis = (16 * 1024) / sizeof(QScriptAnalysis);
+ 
+ struct Paragraph::State {
++	struct Pending {
++		const String *t = nullptr;
++		int length = 0;
++		int blockIndexHint = 0;
++		int blockIndexLimit = -1;
++	};
++
++	void process(bool baseRtl);
++	void process();
++
+ 	QVarLengthArray<QScriptAnalysis, kInlineAnalysis> analysis;
+ 	int position = 0;
++	Pending pending;
++	bool onlyLeftToRight = false;
+ };
+ 
+ struct LineShaper::Backend {
+@@ -108,20 +123,39 @@ struct LineShaper::Backend {
+ 		const QString &text,
+ 		int blockIndexHint,
+ 		int blockIndexLimit)
+-	: engine(
+-		t,
+-		offset,
+-		text,
+-		gsl::span(paragraph.state().analysis).subspan(
+-			offset - paragraph.state().position),
+-		blockIndexHint,
+-		blockIndexLimit) {
++	: t(t)
++	, paragraph(paragraph.state())
++	, offset(offset)
++	, text(text)
++	, blockIndexHint(blockIndexHint)
++	, blockIndexLimit(blockIndexLimit) {
+ 	}
+ 
+-	[[nodiscard]] int itemLength(int item) const;
++	[[nodiscard]] StackEngine &engine();
++	[[nodiscard]] QTextEngine &wrapped() {
++		return engine().wrapped();
++	}
++	[[nodiscard]] const ShapedLine *lookup();
++	void fillKey(int firstBlock);
++	void remember();
++
++	[[nodiscard]] int itemLength(int item);
++	[[nodiscard]] const QScriptItem &item(int index);
+ 	[[nodiscard]] ItemView view(int index);
+ 
+-	StackEngine engine;
++	const not_null<const String*> t;
++	Paragraph::State &paragraph;
++	const int offset = 0;
++	const QString &text;
++	const int blockIndexHint = 0;
++	const int blockIndexLimit = -1;
++
++	std::optional<StackEngine> stack;
++	std::shared_ptr<const ShapedLine> cached;
++	ShapedLineKey key;
++	int firstBlock = 0;
++	bool lookedUp = false;
++
+ 	int first = 0;
+ 	int count = 0;
+ 	QVarLengthArray<int> visualOrder;
+@@ -260,19 +294,12 @@ void ShapedItem::draw(
+ 		// none.
+ 		return;
+ 	}
+-	auto &e = *entry.engine;
+-	if (e.fnt != font) {
+-		e.fnt = font;
+-		e.resetFontEngineCache();
+-	}
+ 	auto item = QTextItemInt();
+ 	item.glyphs = entry.glyphs.mid(glyphsStart, glyphsEnd - glyphsStart);
+-	item.f = &e.fnt;
+-	item.chars = e.layoutData->string.unicode()
+-		+ entry.si->position
+-		+ fromOffset;
++	item.f = &font;
++	item.chars = entry.chars + fromOffset;
+ 	item.num_chars = tillOffset - fromOffset;
+-	item.fontEngine = e.fontEngine(*entry.si);
++	item.fontEngine = FontEngineFor(font, *entry.si);
+ 	item.logClusters = entry.logClusters + fromOffset;
+ 	item.width = QFixed::fromFixed(width(fromOffset, tillOffset).raw());
+ 	item.justified = false;
+@@ -300,7 +327,10 @@ Fixed ShapedItem::rightBearingBefore(int offset) const {
+ 		return {};
+ 	}
+ 	const auto glyph = entry.logClusters[offset - 1];
+-	const auto &fontEngine = _shaper->backend().fontEngines[_index];
++	const auto &backend = _shaper->backend();
++	const auto &fontEngine = backend.cached
++		? backend.cached->parts[_index].engine
++		: backend.fontEngines[_index];
+ 	if (glyph >= entry.si->num_glyphs || !fontEngine) {
+ 		return {};
+ 	}
+@@ -336,10 +366,11 @@ const Paragraph::State &Paragraph::state() const {
+ 
+ void Paragraph::clear() {
+ 	state().analysis.resize(0);
++	state().pending = {};
+ }
+ 
+ bool Paragraph::ready() const {
+-	return !state().analysis.isEmpty();
++	return state().pending.t || !state().analysis.isEmpty();
+ }
+ 
+ void Paragraph::resolve(
+@@ -361,22 +392,42 @@ void Paragraph::resolve(
+ 	if (!length) {
+ 		return;
+ 	}
+-	auto &analysis = state().analysis;
++	state().pending = {
++		.t = t,
++		.length = length,
++		.blockIndexHint = blockIndexHint,
++		.blockIndexLimit = blockIndexLimit,
++	};
++	state().onlyLeftToRight = !baseRtl
++		&& OnlyLeftToRight(t->_text.constData() + position, length);
++	if (!state().onlyLeftToRight) {
++		state().process(baseRtl);
++	}
++}
++
++void Paragraph::State::process(bool baseRtl) {
++	const auto [t, length, hint, limit] = base::take(pending);
+ 	analysis.resize(length);
+ 	auto bidi = BidiAlgorithm(
+ 		t->_text.constData() + position,
+ 		analysis.data(),
+ 		length,
+ 		baseRtl,
+-		begin(t->_blocks) + blockIndexHint,
+-		(blockIndexLimit >= 0)
+-			? (begin(t->_blocks) + blockIndexLimit)
+-			: end(t->_blocks),
++		begin(t->_blocks) + hint,
++		(limit >= 0) ? (begin(t->_blocks) + limit) : end(t->_blocks),
+ 		position);
+ 	bidi.process();
+ }
+ 
++void Paragraph::State::process() {
++	if (pending.t) {
++		process(false);
++	}
++}
++
+ void Paragraph::elide(int position, int count, bool baseRtl) {
++	state().process();
++	state().onlyLeftToRight = false;
+ 	auto &analysis = state().analysis;
+ 	const auto length = position + count;
+ 	if (length > analysis.size()) {
+@@ -390,8 +441,130 @@ void Paragraph::elide(int position, int count, bool baseRtl) {
+ 	}
+ }
+ 
+-int LineShaper::Backend::itemLength(int item) const {
+-	const auto &e = engine.wrapped();
++StackEngine &LineShaper::Backend::engine() {
++	if (!stack) {
++		paragraph.process();
++		stack.emplace(
++			t,
++			offset,
++			text,
++			gsl::span(paragraph.analysis).subspan(offset - paragraph.position),
++			blockIndexHint,
++			blockIndexLimit);
++	}
++	return *stack;
++}
++
++void LineShaper::Backend::fillKey(int firstBlock) {
++	const auto length = int(text.size());
++	const auto till = offset + length;
++	const auto &blocks = t->_blocks;
++	const auto limit = (blockIndexLimit >= 0)
++		? blockIndexLimit
++		: int(blocks.size());
++	const auto font = quintptr(t->_st->font.get());
++	for (auto shift = 0; shift != sizeof(font) * 8; shift += 16) {
++		key.push_back(char16_t(font >> shift));
++	}
++	key.push_back(char16_t(length));
++	key.push_back(char16_t((style::RightToLeft() ? 1 : 0)
++		| (paragraph.onlyLeftToRight ? 2 : 0)));
++	for (auto i = firstBlock; i != limit; ++i) {
++		const auto block = blocks[i].get();
++		const auto position = int(block->position());
++		if (i != firstBlock && position >= till) {
++			break;
++		}
++		const auto type = block->type();
++		const auto width = (type == TextBlockType::Text
++			|| type == TextBlockType::Newline)
++			? 0
++			: block->objectWidth();
++		key.push_back(char16_t(std::max(position - offset, 0)));
++		key.push_back(char16_t(type));
++		key.push_back(char16_t(block->flags().value()));
++		key.push_back(char16_t(width));
++		key.push_back(char16_t(width >> 16));
++	}
++	if (!paragraph.onlyLeftToRight) {
++		const auto from = offset - paragraph.position;
++		for (auto i = 0; i != length; ++i) {
++			key.push_back(char16_t(paragraph.analysis[from + i].bidiLevel));
++		}
++	}
++	const auto chars = reinterpret_cast<const char16_t*>(text.constData());
++	key.append(chars, length);
++}
++
++const ShapedLine *LineShaper::Backend::lookup() {
++	if (!lookedUp) {
++		lookedUp = true;
++		const auto length = int(text.size());
++		if (!stack && length > 0 && length < 1024) {
++			const auto &blocks = t->_blocks;
++			firstBlock = (blockIndexHint < blocks.size()
++				&& blocks[blockIndexHint]->position() <= offset)
++				? blockIndexHint
++				: 0;
++			while (firstBlock + 1 != blocks.size()
++				&& blocks[firstBlock + 1]->position() <= offset) {
++				++firstBlock;
++			}
++			fillKey(firstBlock);
++			cached = FindShapedLine(key);
++		}
++	}
++	return cached.get();
++}
++
++void LineShaper::Backend::remember() {
++	auto &e = wrapped();
++	const auto &list = e.layoutData->items;
++	auto line = std::make_shared<ShapedLine>();
++	line->first = first;
++	line->visualOrder = { visualOrder.begin(), visualOrder.end() };
++	line->positions.reserve(list.size());
++	for (const auto &item : list) {
++		line->positions.push_back(item.position);
++	}
++	for (auto i = 0; i != count; ++i) {
++		line->glyphsCount += list[first + i].num_glyphs;
++	}
++	line->glyphsData.resize(line->glyphsCount * QGlyphLayout::SpaceNeeded);
++	line->logClusters.resize(text.size());
++	line->parts.reserve(count);
++	auto to = QGlyphLayout(line->glyphsData.data(), line->glyphsCount);
++	for (auto i = 0; i != count; ++i) {
++		const auto &item = list[first + i];
++		const auto length = itemLength(first + i);
++		const auto from = e.shapedGlyphs(&item);
++		const auto glyphs = int(item.num_glyphs);
++		std::copy_n(from.offsets, glyphs, to.offsets);
++		std::copy_n(from.glyphs, glyphs, to.glyphs);
++		std::copy_n(from.advances, glyphs, to.advances);
++		std::copy_n(from.justifications, glyphs, to.justifications);
++		std::copy_n(from.attributes, glyphs, to.attributes);
++		std::copy_n(
++			e.logClusters(&item),
++			length,
++			line->logClusters.data() + item.position);
++		const auto block = t->_blocks[blockIndices[i]].get();
++		line->parts.push_back({
++			.item = item,
++			.length = length,
++			.blockIndex = blockIndices[i] - firstBlock,
++			.font = WithFlags(t->_st->font, block->flags()),
++			.engine = fontEngines[i],
++		});
++		line->parts.back().item.glyph_data_offset = line->glyphsCount
++			- to.numGlyphs;
++		to = to.mid(glyphs);
++	}
++	RememberShapedLine(key, std::move(line));
++}
++
++int LineShaper::Backend::itemLength(int item) {
++	const auto &e = wrapped();
+ 	const auto &list = e.layoutData->items;
+ 	const auto next = (item + 1 < int(list.size()))
+ 		? list[item + 1].position
+@@ -399,11 +572,26 @@ int LineShaper::Backend::itemLength(int item) const {
+ 	return next - list[item].position;
+ }
+ 
++const QScriptItem &LineShaper::Backend::item(int index) {
++	return cached
++		? cached->parts[index].item
++		: wrapped().layoutData->items[first + index];
++}
++
+ ItemView LineShaper::Backend::view(int index) {
+-	auto &e = engine.wrapped();
+-	const auto &si = e.layoutData->items[first + index];
++	const auto &si = item(index);
++	if (cached) {
++		return {
++			.chars = text.constData() + si.position,
++			.si = &si,
++			.logClusters = cached->logClusters.data() + si.position,
++			.glyphs = cached->glyphs(si),
++			.length = cached->parts[index].length,
++		};
++	}
++	auto &e = wrapped();
+ 	return {
+-		.engine = &e,
++		.chars = e.layoutData->string.constData() + si.position,
+ 		.si = &si,
+ 		.logClusters = e.logClusters(&si),
+ 		.attributes = attributes ? (attributes + si.position) : nullptr,
+@@ -447,16 +635,19 @@ int LineShaper::itemCount() const {
+ }
+ 
+ Item LineShaper::item(int index) const {
+-	const auto &backend = this->backend();
+-	const auto item = backend.first + index;
+-	const auto &si = backend.engine.wrapped().layoutData->items[item];
++	auto &backend = const_cast<Backend&>(this->backend());
++	const auto &si = backend.item(index);
+ 	return {
+ 		.position = si.position,
+-		.length = backend.itemLength(item),
++		.length = (backend.cached
++			? backend.cached->parts[index].length
++			: backend.itemLength(backend.first + index)),
+ 		.width = Fixed::FromRaw(si.width.value()),
+ 		.ascent = si.ascent.toInt(),
+ 		.descent = si.descent.toInt(),
+-		.blockIndex = backend.blockIndices[index],
++		.blockIndex = (backend.cached
++			? (backend.firstBlock + backend.cached->parts[index].blockIndex)
++			: backend.blockIndices[index]),
+ 		.bidiLevel = uchar(si.analysis.bidiLevel),
+ 		.object = (si.analysis.flags >= QScriptAnalysis::TabOrObject),
+ 		.newline = (si.analysis.flags
+@@ -476,11 +667,22 @@ CharAttribute LineShaper::attribute(int position) const {
+ }
+ 
+ gsl::span<const int> LineShaper::visualOrder() const {
++	if (const auto cached = backend().cached.get()) {
++		return cached->visualOrder;
++	}
+ 	return backend().visualOrder;
+ }
+ 
+ int LineShaper::findItem(int position) const {
+-	return backend().engine.wrapped().findItem(position);
++	auto &backend = const_cast<Backend&>(this->backend());
++	if (const auto line = backend.lookup()) {
++		if (position < 0 || position >= backend.text.size()) {
++			return -1;
++		}
++		const auto &list = line->positions;
++		return int(ranges::upper_bound(list, position) - begin(list)) - 1;
++	}
++	return backend.wrapped().findItem(position);
+ }
+ 
+ void LineShaper::shapeRange(
+@@ -488,10 +690,18 @@ void LineShaper::shapeRange(
+ 		int lastItem,
+ 		bool withAttributes) {
+ 	auto &backend = this->backend();
+-	auto &e = backend.engine.wrapped();
+ 	const auto count = lastItem - firstItem + 1;
+ 	backend.first = firstItem;
+ 	backend.count = count;
++	if (backend.cached) {
++		if (!withAttributes
++			&& backend.cached->first == firstItem
++			&& backend.cached->parts.size() == count) {
++			return;
++		}
++		backend.cached = nullptr;
++	}
++	auto &e = backend.wrapped();
+ 	backend.fontEngines.resize(count);
+ 	backend.blockIndices.resize(count);
+ 	if (withAttributes) {
+@@ -502,9 +712,9 @@ void LineShaper::shapeRange(
+ 	auto levels = QVarLengthArray<uchar>(count);
+ 	auto skipIndex = -1;
+ 	for (auto i = 0; i != count; ++i) {
+-		const auto blockIt = backend.engine.shapeGetBlock(firstItem + i);
++		const auto blockIt = backend.engine().shapeGetBlock(firstItem + i);
+ 		auto &si = e.layoutData->items[firstItem + i];
+-		backend.blockIndices[i] = backend.engine.blockIndex(si.position);
++		backend.blockIndices[i] = backend.engine().blockIndex(si.position);
+ 		if ((*blockIt)->type() == TextBlockType::Skip) {
+ 			// A skip is laid out as if it had no direction of its own, so
+ 			// that it stays at the end of the line it trails.
+@@ -533,6 +743,9 @@ void LineShaper::shapeRange(
+ 		}
+ 		visualOrder[0] = skipIndex;
+ 	}
++	if (backend.lookedUp && !withAttributes && !backend.key.isEmpty()) {
++		backend.remember();
++	}
+ }
+ 
+ ShapedItem LineShaper::shape(int index) {
+@@ -549,7 +762,7 @@ ShapedItem LineShaper::shape(int index) {
+ }
+ 
+ int LineShaper::blockIndex(int position) const {
+-	return backend().engine.blockIndex(position);
++	return const_cast<Backend&>(backend()).engine().blockIndex(position);
+ }
+ 
+ QString FontPath(const QString &path) {
+diff --git a/ui/ui_utility.cpp b/ui/ui_utility.cpp
+index b067d4d99871740133bf3db3b99a2b7615644059..7839fd7df2b8241adfdcc1288b8d553ddabb01bb 100644
+--- a/ui/ui_utility.cpp
++++ b/ui/ui_utility.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "base/platform/base_platform_info.h"
+ #include "ui/integration.h"
++#include "ui/widgets/scroll_layer.h"
+ #include "ui/style/style_core.h"
+ 
+ #include <QtWidgets/QApplication>
+@@ -180,6 +181,7 @@ void RenderWidget(
+ }
+ 
+ void ForceFullRepaint(not_null<QWidget*> widget) {
++	ScrollLayer::InvalidateAll();
+ 	const auto refresher = std::make_unique<QWidget>(widget);
+ 	refresher->setGeometry(widget->rect());
+ 	refresher->show();
+diff --git a/ui/widgets/elastic_scroll.cpp b/ui/widgets/elastic_scroll.cpp
+index 2d713c29eab9a70d79eb09f51be42cc2bb763669..641471a76097e1fae683e374779a55e834217b72 100644
+--- a/ui/widgets/elastic_scroll.cpp
++++ b/ui/widgets/elastic_scroll.cpp
+@@ -7,6 +7,7 @@
+ #include "ui/widgets/elastic_scroll.h"
+ 
+ #include "ui/widgets/scroll_math.h"
++#include "ui/cached_shapes.h"
+ #include "ui/painter.h"
+ #include "ui/ui_phone_mode.h"
+ #include "ui/ui_utility.h"
+@@ -95,7 +96,9 @@ void ElasticScrollBar::refreshGeometry() {
+ 		hide();
+ 		return;
+ 	}
+-	update();
++	const auto wasArea = _area;
++	const auto wasBar = _bar;
++	const auto wasHidden = isHidden();
+ 	const auto skip = _st.deltax;
+ 	const auto fullSkip = _st.deltat + _st.deltab;
+ 	const auto extSize = _vertical ? height() : width();
+@@ -135,9 +138,15 @@ void ElasticScrollBar::refreshGeometry() {
+ 	_bar = _vertical
+ 		? QRect(_area.x(), _area.y() + cutFrom, _area.width(), cutBar)
+ 		: QRect(_area.x() + cutFrom, _area.y(), cutBar, _area.height());
+-	if (isHidden()) {
++	if (wasHidden) {
+ 		show();
+ 	}
++	if (_vertical && PhoneMode() && _area == wasArea) {
++		update(wasBar);
++		update(_bar);
++	} else {
++		update();
++	}
+ }
+ 
+ bool ElasticScrollBar::barHighlighted() const {
+@@ -161,7 +170,9 @@ void ElasticScrollBar::toggle(bool shown, anim::type animated) {
+ 			_shown ? 1. : 0.,
+ 			_st.duration);
+ 	}
+-	update();
++	if (changed || instant) {
++		update();
++	}
+ }
+ 
+ void ElasticScrollBar::toggleOver(bool over, anim::type animated) {
+@@ -229,33 +240,6 @@ void ElasticScrollBar::updateState(ScrollState state) {
+ 	}
+ }
+ 
+-void ElasticScrollBar::paintRounded(
+-		QPainter &p,
+-		QRect rect,
+-		float64 radius) const {
+-	const auto cap = int(std::ceil(radius));
+-	const auto ratio = p.device()->devicePixelRatio();
+-	if (!PhoneMode()
+-		|| !_vertical
+-		|| rect.height() <= 4 * cap
+-		|| rect.width() < 2 * radius
+-		|| ratio != p.device()->devicePixelRatioF()) {
+-		p.drawRoundedRect(rect, radius, radius);
+-		return;
+-	}
+-	const auto top = QRect(rect.topLeft(), QSize(rect.width(), cap));
+-	const auto bottom = top.translated(0, rect.height() - cap);
+-	p.save();
+-	p.setClipRect(top, Qt::IntersectClip);
+-	p.drawRoundedRect(top.adjusted(0, 0, 0, 2 * cap), radius, radius);
+-	p.restore();
+-	p.save();
+-	p.setClipRect(bottom, Qt::IntersectClip);
+-	p.drawRoundedRect(bottom.adjusted(0, -2 * cap, 0, 0), radius, radius);
+-	p.restore();
+-	p.fillRect(rect.adjusted(0, cap, 0, -cap), p.brush());
+-}
+-
+ void ElasticScrollBar::paintEvent(QPaintEvent *e) {
+ 	if (_bar.isEmpty() || _st.barHidden) {
+ 		hide();
+@@ -281,12 +265,15 @@ void ElasticScrollBar::paintEvent(QPaintEvent *e) {
+ 	const auto radius = (_st.round < 0)
+ 		? (std::min(_area.width(), _area.height()) / 2.)
+ 		: _st.round;
+-	if (radius) {
++	if (radius && _vertical && PhoneMode()) {
++		PaintCachedVerticalBar(p, _area, radius, bg);
++		PaintCachedVerticalBar(p, _bar, radius, bar);
++	} else if (radius) {
+ 		PainterHighQualityEnabler hq(p);
+ 		p.setBrush(bg);
+-		paintRounded(p, _area, radius);
++		p.drawRoundedRect(_area, radius, radius);
+ 		p.setBrush(bar);
+-		paintRounded(p, _bar, radius);
++		p.drawRoundedRect(_bar, radius, radius);
+ 	} else {
+ 		p.fillRect(_area, bg);
+ 		p.fillRect(_bar, bar);
+@@ -1213,6 +1200,9 @@ int ElasticScroll::overscrollToAccumulated(int side, int overscroll) const {
+ bool ElasticScroll::eventFilter(QObject *obj, QEvent *e) {
+ 	const auto result = RpWidget::eventFilter(obj, e);
+ 	if (obj == _widget.data()) {
++		if (_contentLayered && e->type() == QEvent::Move) {
++			_widget->setAttribute(Qt::WA_UpdatesDisabled, false);
++		}
+ 		if (filterOutTouchEvent(e)) {
+ 			return true;
+ 		} else if (e->type() == QEvent::Resize) {
+@@ -1639,9 +1629,15 @@ void ElasticScroll::applyScrollTo(int position, bool synthMouseMove) {
+ 	const auto weak = base::make_weak(this);
+ 	_dirtyState = true;
+ 	const auto was = _widget->geometry();
++	if (_contentLayered) {
++		_widget->setAttribute(Qt::WA_UpdatesDisabled);
++	}
+ 	_widget->move(
+ 		_vertical ? _widget->x() : (-position - _contentBottomInset),
+ 		_vertical ? (-position - _contentBottomInset) : _widget->y());
++	if (weak && _contentLayered) {
++		_widget->setAttribute(Qt::WA_UpdatesDisabled, false);
++	}
+ 	if (weak) {
+ 		const auto now = _widget->geometry();
+ 		const auto wasFrom = _vertical ? was.y() : was.x();
+@@ -1651,10 +1647,11 @@ void ElasticScroll::applyScrollTo(int position, bool synthMouseMove) {
+ 		const auto nowTill = nowFrom
+ 			+ (_vertical ? now.height() : now.width());
+ 		const auto mySize = _vertical ? height() : width();
+-		if ((wasFrom > 0 && wasFrom < mySize)
+-			|| (wasTill > 0 && wasTill < mySize)
+-			|| (nowFrom > 0 && nowFrom < mySize)
+-			|| (nowTill > 0 && nowTill < mySize)) {
++		if (!_contentLayered
++			&& ((wasFrom > 0 && wasFrom < mySize)
++				|| (wasTill > 0 && wasTill < mySize)
++				|| (nowFrom > 0 && nowFrom < mySize)
++				|| (nowTill > 0 && nowTill < mySize))) {
+ 			update();
+ 		}
+ 		if (_dirtyState) {
+diff --git a/ui/widgets/elastic_scroll.h b/ui/widgets/elastic_scroll.h
+index 865fd5b4895fadf7976ba5326e382fde37c0e134..69f3b89c9646278fd2d0e29b7596d2a35ea82abe 100644
+--- a/ui/widgets/elastic_scroll.h
++++ b/ui/widgets/elastic_scroll.h
+@@ -50,7 +50,6 @@ public:
+ 	[[nodiscard]] rpl::producer<int> visibleFromDragged() const;
+ 
+ private:
+-	void paintRounded(QPainter &p, QRect rect, float64 radius) const;
+ 	void paintEvent(QPaintEvent *e) override;
+ 	void mousePressEvent(QMouseEvent *e) override;
+ 	void mouseMoveEvent(QMouseEvent *e) override;
+@@ -143,6 +142,9 @@ public:
+ 	[[nodiscard]] QWidget *widget() const;
+ 
+ 	void updateBars();
++	void setContentLayered(bool layered) {
++		_contentLayered = layered;
++	}
+ 
+ 	auto scrollTopValue() const {
+ 		return _vertical
+@@ -218,6 +220,9 @@ public:
+ 	// Shrinks a plain bottom bounce so the content stays at that position.
+ 	void absorbBottomOverscroll(int position);
+ 	void setOverscrollBg(QColor bg);
++	[[nodiscard]] QColor overscrollBg() const {
++		return _overscrollBg.value_or(QColor(0, 0, 0, 0));
++	}
+ 	void setContentBottomInset(int inset);
+ 
+ 	// Decides, while scrolling heads toward an edge, whether the elastic
+@@ -383,6 +388,7 @@ private:
+ 	bool _wheelDirectionLocked : 1 = false;
+ 	bool _insideBottomContentRequest : 1 = false;
+ 	bool _touchOwnerGesture : 1 = false;
++	bool _contentLayered : 1 = false;
+ 
+ 	Fn<bool(not_null<QWheelEvent*>)> _customWheelProcess;
+ 	SmoothWheel _smoothWheel;
+diff --git a/ui/widgets/fields/input_field.cpp b/ui/widgets/fields/input_field.cpp
+index 00141d992839502ac1dc2afb1c2ce88a88a54f1a..6bb6c46b922606529370e5101b18ce5eeea916fc 100644
+--- a/ui/widgets/fields/input_field.cpp
++++ b/ui/widgets/fields/input_field.cpp
+@@ -2330,7 +2330,13 @@ void InputField::addContextMenuHook(ContextMenuHook hook) {
+ }
+ 
+ void InputField::setInstantReplaces(const InstantReplaces &replaces) {
+-	_mutableInstantReplaces = replaces;
++	if (&replaces == &InstantReplaces::Default()) {
++		_ownInstantReplaces = {};
++		_instantReplaces = &replaces;
++	} else {
++		_ownInstantReplaces = replaces;
++		_instantReplaces = &_ownInstantReplaces;
++	}
+ }
+ 
+ void InputField::setInstantReplacesEnabled(
+@@ -5070,7 +5076,7 @@ void InputField::inputMethodEventInner(QInputMethodEvent *e) {
+ }
+ 
+ const InstantReplaces &InputField::instantReplaces() const {
+-	return _mutableInstantReplaces;
++	return *_instantReplaces;
+ }
+ 
+ bool InputField::processMarkdownReplaces(const QString &appended) {
+diff --git a/ui/widgets/fields/input_field.h b/ui/widgets/fields/input_field.h
+index f83eb65a5b5d89d91d4db99e7adddd88418c5064..59d29476fbadf82fdaf2a0034c9f44b914c472dd 100644
+--- a/ui/widgets/fields/input_field.h
++++ b/ui/widgets/fields/input_field.h
+@@ -737,7 +737,8 @@ private:
+ 	int _pressedActionQuoteId = -1;
+ 	rpl::variable<int> _scrollTop;
+ 
+-	InstantReplaces _mutableInstantReplaces;
++	InstantReplaces _ownInstantReplaces;
++	const InstantReplaces *_instantReplaces = &_ownInstantReplaces;
+ 	bool _instantReplacesEnabled = true;
+ 
+ 	struct SystemTextReplaces {
+diff --git a/ui/widgets/menu/menu_add_action_callback_factory.cpp b/ui/widgets/menu/menu_add_action_callback_factory.cpp
+index 6697368bbef36112347dd50836f55a6df9399a17..c6c4a82322b6a4c71810afed97c45c0572f7d6a6 100644
+--- a/ui/widgets/menu/menu_add_action_callback_factory.cpp
++++ b/ui/widgets/menu/menu_add_action_callback_factory.cpp
+@@ -91,4 +91,29 @@ MenuCallback CreateAddActionCallback(
+ 	return CreateAddActionCallback(menu.get());
+ }
+ 
++bool FillsAnyActions(
++		not_null<QWidget*> parent,
++		const style::PopupMenu &st,
++		Fn<void(const MenuCallback&)> fill) {
++	{
++		const auto menu = base::make_unique_q<Ui::PopupMenu>(parent, st);
++		const auto real = CreateAddActionCallback(menu);
++		const auto first = std::make_shared<ItemBase*>(nullptr);
++		fill(MenuCallback([=](MenuCallback::Args args) -> ItemBase* {
++			if (!*first) {
++				*first = real(std::move(args));
++			}
++			return *first;
++		}));
++		if (!menu->empty()) {
++			return true;
++		} else if (!*first) {
++			return false;
++		}
++	}
++	const auto menu = base::make_unique_q<Ui::PopupMenu>(parent, st);
++	fill(CreateAddActionCallback(menu));
++	return !menu->empty();
++}
++
+ } // namespace Ui::Menu
+diff --git a/ui/widgets/menu/menu_add_action_callback_factory.h b/ui/widgets/menu/menu_add_action_callback_factory.h
+index b84b2280f22ff5d4ee0009c5c65ce0f4c004d99b..f279d91611ac88fbed5e974c645be03a3fddf7d4 100644
+--- a/ui/widgets/menu/menu_add_action_callback_factory.h
++++ b/ui/widgets/menu/menu_add_action_callback_factory.h
+@@ -8,6 +8,10 @@
+ 
+ #include "base/unique_qptr.h"
+ 
++namespace style {
++struct PopupMenu;
++} // namespace style
++
+ namespace Ui {
+ class DropdownMenu;
+ class PopupMenu;
+@@ -24,4 +28,9 @@ struct MenuCallback;
+ [[nodiscard]] MenuCallback CreateAddActionCallback(
+ 	const base::unique_qptr<Ui::PopupMenu> &menu);
+ 
++[[nodiscard]] bool FillsAnyActions(
++	not_null<QWidget*> parent,
++	const style::PopupMenu &st,
++	Fn<void(const MenuCallback&)> fill);
++
+ } // namespace Ui::Menu
+diff --git a/ui/widgets/scroll_area.cpp b/ui/widgets/scroll_area.cpp
+index d904130adf054d33e304c29193ca912f9318dc96..d78df2a3bb0a357ccf79299ffa73a99fd96b7211 100644
+--- a/ui/widgets/scroll_area.cpp
++++ b/ui/widgets/scroll_area.cpp
+@@ -7,6 +7,7 @@
+ #include "ui/widgets/scroll_area.h"
+ 
+ #include "ui/widgets/scroll_math.h"
++#include "ui/cached_shapes.h"
+ #include "ui/painter.h"
+ #include "ui/ui_phone_mode.h"
+ #include "ui/ui_utility.h"
+@@ -310,7 +311,10 @@ void ScrollBar::paintEvent(QPaintEvent *e) {
+ 	const auto radius = (_st->round < 0)
+ 		? (std::min(outer.width(), outer.height()) / 2.)
+ 		: _st->round;
+-	if (radius) {
++	if (radius && _vertical && PhoneMode()) {
++		PaintCachedVerticalBar(p, outer, radius, bg);
++		PaintCachedVerticalBar(p, _bar, radius, bar);
++	} else if (radius) {
+ 		PainterHighQualityEnabler hq(p);
+ 		p.setBrush(bg);
+ 		p.drawRoundedRect(outer, radius, radius);
+diff --git a/ui/widgets/scroll_layer.cpp b/ui/widgets/scroll_layer.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0c6c57a8020cb2ac92e21325afe036568de6c44
+--- /dev/null
++++ b/ui/widgets/scroll_layer.cpp
+@@ -0,0 +1,614 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "ui/widgets/scroll_layer.h"
++
++#include "ui/rhi/rhi_layer.h"
++#include "ui/widgets/elastic_scroll.h"
++#include "ui/qt_object_factory.h"
++#include "ui/ui_utility.h"
++#include "base/event_filter.h"
++#include "base/invoke_queued.h"
++#include "styles/style_basic.h"
++
++#include <QtGui/QBackingStore>
++#include <QtGui/QPainter>
++#include <QtGui/QtEvents>
++
++namespace Ui {
++namespace {
++
++constexpr auto kUnderTexture = 0;
++constexpr auto kContentTexture = 1;
++constexpr auto kSpriteTextures = 2;
++constexpr auto kPartRows = 256;
++constexpr auto kFrameBudget = crl::profile_time(2000);
++constexpr auto kScrollingTimeout = crl::time(100);
++constexpr auto kPrepareStep = 64;
++constexpr auto kAheadRows = 192;
++constexpr auto kAheadStep = 96;
++constexpr auto kIdleDelay = crl::time(200);
++constexpr auto kIdleRows = 128;
++
++bool PaintingNow = false;
++bool PreparingNow = false;
++std::vector<not_null<ScrollLayer*>> Layers;
++
++[[nodiscard]] int Wrap(int value, int limit) {
++	const auto result = value % limit;
++	return (result < 0) ? (result + limit) : result;
++}
++
++} // namespace
++
++ScrollLayer::ScrollLayer(ScrollLayerArgs &&args)
++: _args(std::move(args))
++, _idleTimer([=] { updateAllLater(); }) {
++	base::install_event_filter(&_context, _args.content, [=](
++			not_null<QEvent*> e) {
++		if (e->type() == QEvent::Paint && !_active) {
++			refresh();
++		}
++		return base::EventFilterResult::Continue;
++	});
++	InvokeQueued(_args.content, crl::guard(&_context, [=] { refresh(); }));
++	Layers.push_back(this);
++}
++
++ScrollLayer::~ScrollLayer() {
++	Layers.erase(ranges::remove(Layers, not_null(this)), end(Layers));
++	_args.scroll->setContentLayered(false);
++	delete _layer;
++}
++
++bool ScrollLayer::covers(QPaintDevice *device) const {
++	return _active && storeIs(device);
++}
++
++bool ScrollLayer::storeIs(QPaintDevice *device) const {
++	const auto store = _args.content->window()->backingStore();
++	return store && (store->paintDevice() == device);
++}
++
++bool ScrollLayer::Painting() {
++	return PaintingNow;
++}
++
++void ScrollLayer::InvalidateAll() {
++	for (const auto &layer : Layers) {
++		layer->invalidate();
++	}
++}
++
++bool ScrollLayer::Starting() {
++	return ranges::any_of(Layers, [](not_null<ScrollLayer*> layer) {
++		return layer->_args.content->isVisible()
++			&& (layer->_switching
++				|| (layer->_active && layer->_size.isEmpty()));
++	});
++}
++
++bool ScrollLayer::Preparing() {
++	return PreparingNow;
++}
++
++bool ScrollLayer::scrolling() const {
++	return _active && (crl::now() - _movedAt < kScrollingTimeout);
++}
++
++void ScrollLayer::updateLater(QRect rect) {
++	if (!_active) {
++		_args.content->update(rect);
++		return;
++	}
++	for (const auto &already : _late) {
++		if (already.contains(rect)) {
++			return;
++		}
++	}
++	_late.push_back(rect);
++	_layer->update();
++}
++
++void ScrollLayer::updateWhenIdle() {
++	if (_active) {
++		_idleTimer.callOnce(kIdleDelay);
++	}
++}
++
++void ScrollLayer::updateAllLater() {
++	if (!_active || _size.isEmpty()) {
++		return;
++	} else if (scrolling()) {
++		_idleTimer.callOnce(kIdleDelay);
++		return;
++	}
++	const auto top = -_args.content->y();
++	for (auto y = 0; y < _size.height(); y += kIdleRows) {
++		_late.push_back({ 0, top + y, _size.width(), kIdleRows });
++	}
++	for (auto &sprite : _sprites) {
++		sprite.valid = false;
++	}
++	_layer->update();
++}
++
++void ScrollLayer::dropContent() {
++	_valid = QRegion();
++	_late.clear();
++	for (auto &sprite : _sprites) {
++		sprite.valid = false;
++	}
++}
++
++bool ScrollLayer::rendering() const {
++	return _rendering;
++}
++
++void ScrollLayer::refresh() {
++	const auto active = Rhi::Layer::Available()
++		&& (!_args.allowed || _args.allowed());
++	if (_active != active && !_switching) {
++		_switching = true;
++		InvokeQueued(_args.content, [=] {
++			_switching = false;
++			setActive(active);
++		});
++	}
++}
++
++void ScrollLayer::invalidate() {
++	dropContent();
++	_underValid = false;
++	if (_layer) {
++		_layer->update();
++	}
++}
++
++void ScrollLayer::setActive(bool active) {
++	if (_active == active) {
++		return;
++	}
++	_active = active;
++	_args.scroll->setContentLayered(active);
++	if (!active) {
++		delete _layer;
++		clear();
++		_args.content->update();
++		return;
++	}
++	const auto scroll = _args.scroll;
++	_layer = CreateChild<Rhi::Layer>(scroll.get(), [=] { render(); });
++	scroll->sizeValue(
++	) | rpl::on_next([=](QSize size) {
++		_layer->setGeometry(QRect(QPoint(), size));
++	}, _layer->lifetime());
++	_layer->events(
++	) | rpl::filter([](not_null<QEvent*> e) {
++		return (e->type() == QEvent::Hide);
++	}) | rpl::on_next([=] {
++		clear();
++	}, _layer->lifetime());
++	base::install_event_filter(_layer, _args.content, [=](
++			not_null<QEvent*> e) {
++		if (e->type() == QEvent::Move) {
++			const auto y = _args.content->y();
++			_movingDown = (y < _movedTo);
++			_movedTo = y;
++			_movedAt = crl::now();
++			_layer->update();
++			updateWhenIdle();
++		}
++		return base::EventFilterResult::Continue;
++	});
++	style::PaletteChanged(
++	) | rpl::on_next([=] {
++		invalidate();
++	}, _layer->lifetime());
++	_layer->lower();
++	_args.content->lower();
++	_layer->showContentOf(_args.content, [=](const QRegion &region) {
++		contentDirty(region);
++	});
++	_layer->setWholeRepaint([=] { _parentRepainted = true; });
++	_layer->show();
++}
++
++void ScrollLayer::contentDirty(const QRegion &region) {
++	_valid -= region;
++	for (auto &sprite : _sprites) {
++		if (region.intersects(sprite.rect)) {
++			sprite.valid = false;
++		}
++	}
++}
++
++void ScrollLayer::clear() {
++	_valid = QRegion();
++	_underValid = false;
++	_size = QSize();
++	_placed.clear();
++	_late.clear();
++	_buffer = QImage();
++	if (_layer) {
++		for (auto i = 0, count = int(_sprites.size()); i != count; ++i) {
++			_layer->resetTexture(kSpriteTextures + i, QSize());
++		}
++	}
++	_sprites.clear();
++	if (_layer) {
++		_layer->setQuads({});
++		_layer->resetTexture(kUnderTexture, QSize());
++		_layer->resetTexture(kContentTexture, QSize());
++	}
++}
++
++void ScrollLayer::render() {
++	refresh();
++
++	const auto size = _layer->size();
++	const auto ratio = style::DevicePixelRatio();
++	const auto generation = _layer->generation();
++	if (size.isEmpty()) {
++		return;
++	} else if (_size != size
++		|| _ratio != ratio
++		|| _generation != generation) {
++		_size = size;
++		_ratio = ratio;
++		_generation = generation;
++		dropContent();
++		_underValid = false;
++		_buffer = QImage();
++		if (_args.paintUnder) {
++			_layer->resetTexture(kUnderTexture, size * ratio);
++		}
++		_layer->resetTexture(
++			kContentTexture,
++			QSize(size.width(), ringHeight()) * ratio);
++	}
++	if (_args.paintUnder) {
++		renderUnder();
++	}
++	renderContent();
++}
++
++void ScrollLayer::renderUnder() {
++	const auto changed = _args.underChanged();
++	if (_underValid && !changed) {
++		return;
++	}
++	auto image = QImage(
++		_size * _ratio,
++		QImage::Format_ARGB32_Premultiplied);
++	image.setDevicePixelRatio(_ratio);
++	{
++		auto p = QPainter(&image);
++		_args.paintUnder(p, QRect(QPoint(), _size));
++	}
++	image.setDevicePixelRatio(1.);
++	_layer->upload(kUnderTexture, QPoint(), std::move(image));
++	_underValid = true;
++}
++
++void ScrollLayer::renderContent() {
++	const auto started = crl::profile();
++	const auto content = _args.content;
++	const auto position = content->pos();
++	const auto visible = QRect(-position, _size).intersected(content->rect());
++
++	if (_args.floating) {
++		renderFloating();
++	}
++
++	const auto ring = ringRect(visible);
++	_valid &= ring;
++	auto missing = QRegion(visible) - _valid;
++	if (_args.paintsAhead && scrolling() && !missing.isEmpty()) {
++		const auto &next = _movingDown
++			? *(missing.end() - 1)
++			: *missing.begin();
++		const auto leading = _movingDown
++			? (next.y() + next.height() == visible.y() + visible.height())
++			: (next.y() == visible.y());
++		if (leading && next.height() < kAheadStep) {
++			const auto top = _movingDown
++				? next.y()
++				: (next.y() + next.height() - kAheadStep);
++			missing += QRegion(ring.intersected(
++				QRect(visible.x(), top, visible.width(), kAheadStep))) - _valid;
++		}
++	}
++	if (base::take(_parentRepainted)
++		&& missing.boundingRect() != visible) {
++		updateWhenIdle();
++	}
++	_valid += missing;
++
++	const auto wasCovered = base::take(_covered);
++	_covered = _args.covered && _args.covered();
++	if (_covered) {
++		for (const auto &rect : missing) {
++			for (auto y = 0; y < rect.height(); y += kIdleRows) {
++				_late.push_back(rect.intersected(QRect(
++					rect.x(),
++					rect.y() + y,
++					rect.width(),
++					kIdleRows)));
++			}
++		}
++	}
++
++	auto part = QRect();
++	const auto flush = [&] {
++		for (auto y = part.y(); y < part.y() + part.height(); y += kPartRows) {
++			renderPart(part.intersected(
++				QRect(part.x(), y, part.width(), kPartRows)));
++		}
++	};
++	for (const auto &rect : _covered ? QRegion() : missing) {
++		if (rect.y() > part.y() + part.height()) {
++			flush();
++			part = rect;
++		} else {
++			part = part.united(rect);
++		}
++	}
++	flush();
++	renderLate((wasCovered && !_covered)
++		? std::numeric_limits<crl::profile_time>::max()
++		: (started + kFrameBudget));
++	if (scrolling()
++		&& crl::profile() - started < kFrameBudget
++		&& (!missing.isEmpty() || !renderAhead(visible))) {
++		prepareAhead(visible);
++	}
++
++	auto quads = std::vector<Rhi::LayerQuad>();
++	const auto pixels = QSizeF(_size * _ratio);
++	if (_args.paintUnder) {
++		quads.push_back({
++			.texture = kUnderTexture,
++			.to = QRectF(QPointF(), pixels),
++			.from = QRectF(QPointF(), pixels),
++			.blend = false,
++		});
++	} else {
++		quads.push_back({
++			.to = QRectF(QPointF(), pixels),
++			.from = QRectF(0., 0., 1., 1.),
++			.color = _args.scroll->overscrollBg(),
++			.blend = false,
++		});
++	}
++	if (!visible.isEmpty()) {
++		const auto to = QRect(
++			visible.topLeft() + position,
++			visible.size());
++		quads.push_back({
++			.texture = kContentTexture,
++			.to = QRectF(QPointF(to.topLeft() * _ratio), to.size() * _ratio),
++			.from = QRectF(
++				visible.x() * _ratio,
++				Wrap(visible.y() * _ratio, ringHeight() * _ratio),
++				visible.width() * _ratio,
++				visible.height() * _ratio),
++			.blend = (_args.paintUnder != nullptr),
++		});
++	}
++	for (auto i = 0, count = int(_sprites.size()); i != count; ++i) {
++		const auto &sprite = _sprites[i];
++		if (sprite.key) {
++			const auto to = sprite.rect.translated(position);
++			const auto size = to.size() * _ratio;
++			quads.push_back({
++				.texture = kSpriteTextures + i,
++				.to = QRectF(QPointF(to.topLeft() * _ratio), size),
++				.from = QRectF(QPointF(), size),
++			});
++		}
++	}
++	_layer->setQuads(std::move(quads));
++}
++
++int ScrollLayer::ringHeight() const {
++	return _size.height() + (_args.paintsAhead ? kAheadRows : 0);
++}
++
++QRect ScrollLayer::ringRect(QRect visible) const {
++	if (visible.isEmpty()) {
++		return QRect();
++	}
++	const auto height = ringHeight();
++	const auto top = _movingDown
++		? visible.y()
++		: (visible.y() + visible.height() - height);
++	return QRect(visible.x(), top, visible.width(), height).intersected(
++		_args.content->rect());
++}
++
++bool ScrollLayer::renderAhead(QRect visible) {
++	const auto ahead = QRegion(ringRect(visible)) - _valid;
++	if (ahead.isEmpty()) {
++		return false;
++	}
++	const auto &next = _movingDown ? *ahead.begin() : *(ahead.end() - 1);
++	const auto height = std::min(next.height(), kAheadStep);
++	const auto part = QRect(
++		next.x(),
++		_movingDown ? next.y() : (next.y() + next.height() - height),
++		next.width(),
++		height);
++	renderPart(part);
++	_valid += part;
++	return true;
++}
++
++void ScrollLayer::renderLate(crl::profile_time till) {
++	const auto visible = _valid.boundingRect();
++	while (!_late.empty() && crl::profile() < till) {
++		const auto rect = _late.front().intersected(visible);
++		_late.erase(begin(_late));
++		if (!rect.isEmpty()) {
++			for (auto y = rect.y(); y < rect.y() + rect.height();) {
++				const auto part = rect.intersected(
++					QRect(rect.x(), y, rect.width(), kPartRows));
++				renderPart(part);
++				y += part.height();
++			}
++		}
++	}
++	if (!_late.empty()) {
++		_layer->update();
++	}
++}
++
++void ScrollLayer::prepareAhead(QRect visible) {
++	const auto edge = _movingDown
++		? (visible.y() + visible.height())
++		: visible.y();
++	const auto limit = edge + (_movingDown ? 1 : -1) * visible.height();
++	const auto ahead = _movingDown
++		? (_preparedTill >= edge && _preparedTill <= limit)
++		: (_preparedTill <= edge && _preparedTill >= limit);
++	const auto y = ahead ? _preparedTill : edge;
++	const auto height = _args.content->height();
++	if (y == limit || y < 0 || y >= height) {
++		return;
++	}
++	PreparingNow = true;
++	if (_args.prepareAhead) {
++		_preparedTill = _args.prepareAhead(y, _movingDown).value_or(limit);
++	} else {
++		auto image = QImage(
++			QSize(_ratio, _ratio),
++			QImage::Format_ARGB32_Premultiplied);
++		image.setDevicePixelRatio(_ratio);
++		_rendering = PaintingNow = true;
++		Rhi::Layer::PaintContent(_args.content, image, QRect(0, y, 1, 1));
++		_rendering = PaintingNow = false;
++		_preparedTill = y + (_movingDown ? kPrepareStep : -kPrepareStep);
++	}
++	PreparingNow = false;
++}
++
++void ScrollLayer::renderFloating() {
++	const auto floating = _args.floating();
++	auto placed = std::vector<QRect>();
++	for (const auto &entry : floating) {
++		if (!entry.moves) {
++			placed.push_back(entry.rect);
++		}
++	}
++	for (const auto &rect : _placed) {
++		if (!ranges::contains(placed, rect)) {
++			_valid -= rect;
++		}
++	}
++	for (const auto &rect : placed) {
++		if (!ranges::contains(_placed, rect)) {
++			_valid -= rect;
++		}
++	}
++	_placed = std::move(placed);
++
++	for (auto &sprite : _sprites) {
++		if (sprite.key && !ranges::any_of(floating, [&](const auto &entry) {
++			return entry.moves && (entry.key == sprite.key);
++		})) {
++			sprite = Sprite();
++		}
++	}
++	for (const auto &entry : floating) {
++		if (!entry.moves) {
++			continue;
++		}
++		auto i = ranges::find(_sprites, entry.key, &Sprite::key);
++		if (i == end(_sprites)) {
++			i = ranges::find(_sprites, uint64(0), &Sprite::key);
++			if (i == end(_sprites)) {
++				i = _sprites.insert(end(_sprites), Sprite());
++			}
++			i->key = entry.key;
++		}
++		if (i->rect.size() != entry.rect.size()
++			|| i->state != entry.state) {
++			i->valid = false;
++		}
++		i->state = entry.state;
++		i->rect = entry.rect;
++		if (i->valid) {
++			continue;
++		}
++		i->valid = true;
++		auto image = QImage(
++			entry.rect.size() * _ratio,
++			QImage::Format_ARGB32_Premultiplied);
++		image.setDevicePixelRatio(_ratio);
++		image.fill(Qt::transparent);
++		{
++			auto p = QPainter(&image);
++			p.translate(-entry.rect.topLeft());
++			_args.paintFloating(p, entry.rect);
++		}
++		image.setDevicePixelRatio(1.);
++		const auto index = kSpriteTextures + int(i - begin(_sprites));
++		_layer->resetTexture(index, image.size());
++		_layer->upload(index, QPoint(), std::move(image));
++	}
++}
++
++QImage ScrollLayer::acquireImage(QSize size) {
++	constexpr auto kFormat = QImage::Format_ARGB32_Premultiplied;
++	const auto bytes = qsizetype(4) * size.width() * size.height();
++	if (_buffer.isNull() || _buffer.sizeInBytes() < bytes) {
++		_buffer = QImage(
++			_size.width() * _ratio,
++			kPartRows * _ratio,
++			kFormat);
++	} else if (!_buffer.isDetached()) {
++		return QImage(size, kFormat);
++	}
++	const auto bits = _buffer.bits();
++	return QImage(
++		bits,
++		size.width(),
++		size.height(),
++		size.width() * 4,
++		kFormat,
++		[](void *image) { delete static_cast<QImage*>(image); },
++		new QImage(_buffer));
++}
++
++void ScrollLayer::renderPart(QRect part) {
++	const auto size = part.size() * _ratio;
++	auto image = acquireImage(size);
++	image.setDevicePixelRatio(_ratio);
++	image.fill(Qt::transparent);
++	_rendering = PaintingNow = true;
++	Rhi::Layer::PaintContent(_args.content, image, part);
++	_rendering = PaintingNow = false;
++	image.setDevicePixelRatio(1.);
++
++	const auto left = part.x() * _ratio;
++	const auto limit = ringHeight() * _ratio;
++	const auto from = Wrap(part.y() * _ratio, limit);
++	const auto first = std::min(size.height(), limit - from);
++	if (first == size.height()) {
++		_layer->upload(kContentTexture, QPoint(left, from), std::move(image));
++		return;
++	}
++	_layer->upload(
++		kContentTexture,
++		QPoint(left, from),
++		image.copy(0, 0, size.width(), first));
++	_layer->upload(
++		kContentTexture,
++		QPoint(left, 0),
++		image.copy(0, first, size.width(), size.height() - first));
++}
++
++} // namespace Ui
+diff --git a/ui/widgets/scroll_layer.h b/ui/widgets/scroll_layer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f85f3f368e8e4d9580ac440453365b9473dc7121
+--- /dev/null
++++ b/ui/widgets/scroll_layer.h
+@@ -0,0 +1,116 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "base/timer.h"
++#include "base/weak_ptr.h"
++#include "ui/rhi/rhi_layer.h"
++
++#include <QtGui/QRegion>
++
++class QPainter;
++class QPaintEvent;
++
++namespace Ui {
++
++class ElasticScroll;
++class RpWidget;
++
++struct ScrollLayerFloating {
++	uint64 key = 0;
++	QRect rect;
++	int state = 0;
++	bool moves = false;
++};
++
++struct ScrollLayerArgs {
++	not_null<ElasticScroll*> scroll;
++	not_null<RpWidget*> content;
++	Fn<bool()> allowed;
++	Fn<bool()> covered;
++	Fn<bool()> underChanged;
++	Fn<void(QPainter&, QRect)> paintUnder;
++	Fn<std::vector<ScrollLayerFloating>()> floating;
++	Fn<void(QPainter&, QRect)> paintFloating;
++	Fn<std::optional<int>(int y, bool down)> prepareAhead;
++	bool paintsAhead = false;
++};
++
++class ScrollLayer final : public base::has_weak_ptr {
++public:
++	explicit ScrollLayer(ScrollLayerArgs &&args);
++	~ScrollLayer();
++
++	[[nodiscard]] static bool Painting();
++	[[nodiscard]] static bool Preparing();
++	static void InvalidateAll();
++	[[nodiscard]] static bool Starting();
++
++	void invalidate();
++	void updateLater(QRect rect);
++	void updateWhenIdle();
++	[[nodiscard]] bool scrolling() const;
++	[[nodiscard]] bool active() const {
++		return _active;
++	}
++	[[nodiscard]] bool covers(QPaintDevice *device) const;
++	[[nodiscard]] bool rendering() const;
++
++private:
++	void refresh();
++
++	struct Sprite {
++		uint64 key = 0;
++		QRect rect;
++		int state = 0;
++		bool valid = false;
++	};
++
++	[[nodiscard]] bool storeIs(QPaintDevice *device) const;
++	void setActive(bool active);
++	void render();
++	void renderUnder();
++	void renderContent();
++	void renderPart(QRect part);
++	void renderFloating();
++	void updateAllLater();
++	void dropContent();
++	void renderLate(crl::profile_time till);
++	bool renderAhead(QRect visible);
++	void prepareAhead(QRect visible);
++	void contentDirty(const QRegion &region);
++	[[nodiscard]] QImage acquireImage(QSize size);
++	[[nodiscard]] int ringHeight() const;
++	[[nodiscard]] QRect ringRect(QRect visible) const;
++	void clear();
++
++	const ScrollLayerArgs _args;
++	QObject _context;
++	QPointer<Rhi::Layer> _layer;
++	QSize _size;
++	QRegion _valid;
++	std::vector<QRect> _placed;
++	std::vector<Sprite> _sprites;
++	std::vector<QRect> _late;
++	base::Timer _idleTimer;
++	crl::time _movedAt = 0;
++	int _movedTo = 0;
++	int _preparedTill = 0;
++	bool _movingDown = false;
++	bool _covered = false;
++	bool _parentRepainted = false;
++	QImage _buffer;
++	int _generation = -1;
++	int _ratio = 0;
++	bool _underValid = false;
++	bool _active = false;
++	bool _switching = false;
++	bool _rendering = false;
++
++};
++
++} // namespace Ui
