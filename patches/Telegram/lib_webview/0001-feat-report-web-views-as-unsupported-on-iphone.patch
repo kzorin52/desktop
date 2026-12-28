@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 08:35:09 +0300
+Subject: [PATCH] feat: report web views as unsupported on iphone
+
+---
+ CMakeLists.txt                       |  2 +
+ webview/platform/ios/webview_ios.cpp | 57 ++++++++++++++++++++++++++++
+ webview/webview_interface.h          |  1 +
+ 3 files changed, 60 insertions(+)
+ create mode 100644 webview/platform/ios/webview_ios.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1ce6de8c0a69ff61728850898298c3ed195d42b4..e24b87d986f5a5bc1b4a6338c9091eda4a4fa553 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -22,6 +22,8 @@ PRIVATE
+     webview/webview_embed.h
+     webview/webview_interface.h
+ 
++    webview/platform/ios/webview_ios.cpp
++
+     webview/platform/mac/webview_mac.h
+     webview/platform/mac/webview_mac.mm
+ 
+diff --git a/webview/platform/ios/webview_ios.cpp b/webview/platform/ios/webview_ios.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a28203aa0545728ae045ccd846cebde5b0fae51
+--- /dev/null
++++ b/webview/platform/ios/webview_ios.cpp
+@@ -0,0 +1,57 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "webview/webview_interface.h"
++
++#include "base/random.h"
++
++namespace Webview {
++
++Available Availability() {
++	return {
++		.error = Available::Error::NotSupported,
++		.details = "Web pages don't open inside the app on iPhone.",
++	};
++}
++
++bool HiddenSupported() {
++	return false;
++}
++
++bool KnownVulnerable() {
++	return false;
++}
++
++bool SupportsEmbedAfterCreate() {
++	return false;
++}
++
++bool SeparateStorageIdSupported() {
++	return false;
++}
++
++std::unique_ptr<Interface> CreateInstance(Config config) {
++	return nullptr;
++}
++
++std::string GenerateStorageToken() {
++	constexpr auto kSize = 16;
++	auto result = std::string(kSize, ' ');
++	base::RandomFill(result.data(), result.size());
++	return result;
++}
++
++void ClearStorageDataByToken(const std::string &token) {
++}
++
++bool DeferTemporaryStorageRemoval(const QString &path) {
++	return false;
++}
++
++void ClearStaleTemporaryStorage() {
++}
++
++} // namespace Webview
+diff --git a/webview/webview_interface.h b/webview/webview_interface.h
+index 33ac6f8b84e8bec0e45c1751ef43692735d96a34..2d51ef43ff36e1dcccbb9332fbc17718d04f08ad 100644
+--- a/webview/webview_interface.h
++++ b/webview/webview_interface.h
+@@ -200,6 +200,7 @@ struct Available {
+ 		NoWebview2,
+ 		NoWebKitGTK,
+ 		OldWindows,
++		NotSupported,
+ 	};
+ 	Error error = Error::None;
+ 	bool customSchemeRequests = false;

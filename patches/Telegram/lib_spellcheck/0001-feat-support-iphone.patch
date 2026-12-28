@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 08:35:08 +0300
+Subject: [PATCH] feat: support iphone
+
+---
+ CMakeLists.txt                             |  4 ++
+ spellcheck/platform/ios/language_ios.h     |  9 ++++
+ spellcheck/platform/ios/language_ios.mm    | 29 ++++++++++++
+ spellcheck/platform/ios/spellcheck_ios.h   |  9 ++++
+ spellcheck/platform/ios/spellcheck_ios.mm  | 52 ++++++++++++++++++++++
+ spellcheck/spellcheck_highlight_syntax.cpp |  6 +--
+ spellcheck/spelling_highlighter.cpp        |  2 +-
+ 7 files changed, 107 insertions(+), 4 deletions(-)
+ create mode 100644 spellcheck/platform/ios/language_ios.h
+ create mode 100644 spellcheck/platform/ios/language_ios.mm
+ create mode 100644 spellcheck/platform/ios/spellcheck_ios.h
+ create mode 100644 spellcheck/platform/ios/spellcheck_ios.mm
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 410e1622f1b6577260b2d2e8cc32593f9f4612ba..3726cda540a0a5a462aa5ad84481feca95c0767b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -42,6 +42,10 @@ PRIVATE
+     spellcheck/platform/mac/language_mac.mm
+     spellcheck/platform/mac/spellcheck_mac.h
+     spellcheck/platform/mac/spellcheck_mac.mm
++    spellcheck/platform/ios/language_ios.h
++    spellcheck/platform/ios/language_ios.mm
++    spellcheck/platform/ios/spellcheck_ios.h
++    spellcheck/platform/ios/spellcheck_ios.mm
+     spellcheck/platform/win/language_win.cpp
+     spellcheck/platform/win/language_win.h
+     spellcheck/platform/win/spellcheck_win.cpp
+diff --git a/spellcheck/platform/ios/language_ios.h b/spellcheck/platform/ios/language_ios.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed37d9b20b150f4a21dcefa52664f4391d2ffc37
+--- /dev/null
++++ b/spellcheck/platform/ios/language_ios.h
+@@ -0,0 +1,9 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "spellcheck/platform/platform_language.h"
+diff --git a/spellcheck/platform/ios/language_ios.mm b/spellcheck/platform/ios/language_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..87004bbf5f541cfcc9353bed1b1c1c3ba2e4e222
+--- /dev/null
++++ b/spellcheck/platform/ios/language_ios.mm
+@@ -0,0 +1,29 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "spellcheck/platform/ios/language_ios.h"
++
++#include "base/platform/ios/base_utilities_ios.h"
++
++#include <QtCore/QLocale>
++
++#import <NaturalLanguage/NLLanguageRecognizer.h>
++
++namespace Platform::Language {
++
++LanguageId Recognize(QStringView text) {
++	@autoreleasepool {
++
++	const auto language = [NLLanguageRecognizer
++		dominantLanguageForString:Q2NSString(text)];
++	return (language && ![language isEqualToString:NLLanguageUndetermined])
++		? LanguageId{ QLocale(NS2QString(language)).language() }
++		: LanguageId();
++
++	}
++}
++
++} // namespace Platform::Language
+diff --git a/spellcheck/platform/ios/spellcheck_ios.h b/spellcheck/platform/ios/spellcheck_ios.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b83c0754b4d596556fac62d92d19582174300cc
+--- /dev/null
++++ b/spellcheck/platform/ios/spellcheck_ios.h
+@@ -0,0 +1,9 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "spellcheck/platform/platform_spellcheck.h"
+diff --git a/spellcheck/platform/ios/spellcheck_ios.mm b/spellcheck/platform/ios/spellcheck_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..948fc4612d6971707b792ab9813d5baac158b9e1
+--- /dev/null
++++ b/spellcheck/platform/ios/spellcheck_ios.mm
+@@ -0,0 +1,52 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "spellcheck/platform/ios/spellcheck_ios.h"
++
++namespace Platform::Spellchecker {
++
++bool IsSystemSpellchecker() {
++	return true;
++}
++
++bool CheckSpelling(const QString &wordToCheck) {
++	return true;
++}
++
++bool IsWordInDictionary(const QString &wordToCheck) {
++	return false;
++}
++
++void Init() {
++}
++
++std::vector<QString> ActiveLanguages() {
++	return {};
++}
++
++void FillSuggestionList(
++	const QString &wrongWord,
++	std::vector<QString> *optionalSuggestions) {
++}
++
++void AddWord(const QString &word) {
++}
++
++void RemoveWord(const QString &word) {
++}
++
++void IgnoreWord(const QString &word) {
++}
++
++void CheckSpellingText(
++	const QString &text,
++	MisspelledWords *misspelledWords) {
++}
++
++void UpdateLanguages(std::vector<int> languages) {
++}
++
++} // namespace Platform::Spellchecker
+diff --git a/spellcheck/spellcheck_highlight_syntax.cpp b/spellcheck/spellcheck_highlight_syntax.cpp
+index 8fd9614bfec9d70e16d5fc7ac946e7a5ae7af233..965aa9785b0a94dce1c71e691750a2a78e7d7bad 100644
+--- a/spellcheck/spellcheck_highlight_syntax.cpp
++++ b/spellcheck/spellcheck_highlight_syntax.cpp
+@@ -22,15 +22,15 @@
+ #include <string>
+ 
+ void spellchecker_InitHighlightingResource() {
+-#ifdef Q_OS_MACOS // Use resources from the .app bundle on macOS.
++#ifdef Q_OS_DARWIN // Use resources from the .app bundle on macOS.
+ 
+ 	base::RegisterBundledResources(u"lib_spellcheck.rcc"_q);
+ 
+-#else // Q_OS_MACOS
++#else // Q_OS_DARWIN
+ 
+ 	Q_INIT_RESOURCE(highlighting);
+ 
+-#endif // Q_OS_MACOS
++#endif // Q_OS_DARWIN
+ }
+ 
+ namespace Spellchecker {
+diff --git a/spellcheck/spelling_highlighter.cpp b/spellcheck/spelling_highlighter.cpp
+index 5cc8a6887aa47e878f006909762ddc7130b901b5..1ed9f27c2b8a4dc1338f3af19f6015b80ced0f79 100644
+--- a/spellcheck/spelling_highlighter.cpp
++++ b/spellcheck/spelling_highlighter.cpp
+@@ -154,7 +154,7 @@ inline MisspelledWord RangeFromCursorSelection(const QTextCursor &cursor) {
+ }
+ 
+ [[nodiscard]] bool SpellcheckSuggestEvent(not_null<QKeyEvent*> e) {
+-	const auto modifier = Platform::IsMac()
++	const auto modifier = (Platform::IsMac() || Platform::IsIOS())
+ 		? Qt::MetaModifier
+ 		: Qt::ControlModifier;
+ 	return (e->key() == Qt::Key_Space) && e->modifiers().testFlag(modifier);

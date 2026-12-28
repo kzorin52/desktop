@@ -1,0 +1,1584 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 08:35:08 +0300
+Subject: [PATCH] feat: support iphone
+
+---
+ CMakeLists.txt                                |  17 +
+ base/crash_report_writer.cpp                  |  18 +-
+ base/options.cpp                              |   2 +
+ base/platform/base_platform_info.h            |   8 +-
+ base/platform/ios/base_battery_saving_ios.mm  |  59 ++++
+ base/platform/ios/base_file_utilities_ios.mm  | 143 ++++++++
+ .../platform/ios/base_global_shortcuts_ios.mm |  33 ++
+ base/platform/ios/base_haptic_ios.mm          |  24 ++
+ base/platform/ios/base_info_ios.h             |  47 +++
+ base/platform/ios/base_info_ios.mm            | 151 ++++++++
+ base/platform/ios/base_last_input_ios.mm      |  15 +
+ base/platform/ios/base_layout_switch_ios.mm   |  15 +
+ .../ios/base_network_reachability_ios.mm      |  61 ++++
+ .../ios/base_power_save_blocker_ios.mm        |  40 +++
+ base/platform/ios/base_process_ios.mm         |  20 ++
+ .../ios/base_screen_reader_state_ios.h        |  27 ++
+ .../ios/base_screen_reader_state_ios.mm       |  42 +++
+ .../ios/base_system_media_controls_ios.mm     | 328 ++++++++++++++++++
+ base/platform/ios/base_system_unlock_ios.mm   |  77 ++++
+ base/platform/ios/base_url_scheme_ios.mm      |  35 ++
+ base/platform/ios/base_utilities_ios.h        |  41 +++
+ base/platform/linux/base_info_linux.h         |   1 +
+ base/platform/mac/base_info_mac.h             |   1 +
+ base/platform/win/base_info_win.h             |   1 +
+ base/screen_reader_state.cpp                  |   8 +-
+ base/screen_reader_state.h                    |   4 +-
+ base/single_instance.cpp                      |   4 +
+ base/unixtime.cpp                             |   6 +-
+ 28 files changed, 1216 insertions(+), 12 deletions(-)
+ create mode 100644 base/platform/ios/base_battery_saving_ios.mm
+ create mode 100644 base/platform/ios/base_file_utilities_ios.mm
+ create mode 100644 base/platform/ios/base_global_shortcuts_ios.mm
+ create mode 100644 base/platform/ios/base_haptic_ios.mm
+ create mode 100644 base/platform/ios/base_info_ios.h
+ create mode 100644 base/platform/ios/base_info_ios.mm
+ create mode 100644 base/platform/ios/base_last_input_ios.mm
+ create mode 100644 base/platform/ios/base_layout_switch_ios.mm
+ create mode 100644 base/platform/ios/base_network_reachability_ios.mm
+ create mode 100644 base/platform/ios/base_power_save_blocker_ios.mm
+ create mode 100644 base/platform/ios/base_process_ios.mm
+ create mode 100644 base/platform/ios/base_screen_reader_state_ios.h
+ create mode 100644 base/platform/ios/base_screen_reader_state_ios.mm
+ create mode 100644 base/platform/ios/base_system_media_controls_ios.mm
+ create mode 100644 base/platform/ios/base_system_unlock_ios.mm
+ create mode 100644 base/platform/ios/base_url_scheme_ios.mm
+ create mode 100644 base/platform/ios/base_utilities_ios.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5ad2edea219a33dcc46a2a0c3c617927a5b6e53e..9ef015e88366a7a3164218c6eec9bff8d32e8ac6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -17,6 +17,23 @@ get_filename_component(src_loc . REALPATH)
+ target_precompile_headers(lib_base PRIVATE $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:${src_loc}/base/base_pch.h>)
+ nice_target_sources(lib_base ${src_loc}
+ PRIVATE
++    base/platform/ios/base_battery_saving_ios.mm
++    base/platform/ios/base_file_utilities_ios.mm
++    base/platform/ios/base_global_shortcuts_ios.mm
++    base/platform/ios/base_haptic_ios.mm
++    base/platform/ios/base_info_ios.h
++    base/platform/ios/base_info_ios.mm
++    base/platform/ios/base_last_input_ios.mm
++    base/platform/ios/base_layout_switch_ios.mm
++    base/platform/ios/base_network_reachability_ios.mm
++    base/platform/ios/base_power_save_blocker_ios.mm
++    base/platform/ios/base_process_ios.mm
++    base/platform/ios/base_screen_reader_state_ios.h
++    base/platform/ios/base_screen_reader_state_ios.mm
++    base/platform/ios/base_system_media_controls_ios.mm
++    base/platform/ios/base_system_unlock_ios.mm
++    base/platform/ios/base_url_scheme_ios.mm
++    base/platform/ios/base_utilities_ios.h
+     base/platform/linux/base_battery_saving_linux.cpp
+     base/platform/linux/base_battery_saving_linux.h
+     base/platform/linux/base_file_utilities_linux.cpp
+diff --git a/base/crash_report_writer.cpp b/base/crash_report_writer.cpp
+index 446d1a2d865e7241a206790fc2c27e59286df1c3..f36fda49d18ed69b0e611ab259926d568e42d3df 100644
+--- a/base/crash_report_writer.cpp
++++ b/base/crash_report_writer.cpp
+@@ -18,9 +18,9 @@
+ #include <new>
+ #include <mutex>
+ 
+-#if !defined Q_OS_MACOS || defined MAC_USE_BREAKPAD
++#if !defined Q_OS_IOS && (!defined Q_OS_MACOS || defined MAC_USE_BREAKPAD)
+ #define USE_BREAKPAD
+-#endif // !Q_OS_MACOS || MAC_USE_BREAKPAD
++#endif // !Q_OS_IOS && (!Q_OS_MACOS || MAC_USE_BREAKPAD)
+ 
+ // see https://blog.inventic.eu/2012/08/qt-and-google-breakpad/
+ #ifdef Q_OS_WIN
+@@ -49,6 +49,12 @@
+ #include <client/crashpad_client.h>
+ #endif // USE_BREAKPAD
+ 
++#elif defined Q_OS_IOS // Q_OS_WIN || Q_OS_MACOS
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
+ #else // Q_OS_MACOS
+ 
+ #include <execinfo.h>
+@@ -105,6 +111,8 @@ const char *PlatformString() {
+ 		return "MacAppStore";
+ 	} else if (Platform::IsMac()) {
+ 		return "MacOS";
++	} else if (Platform::IsIOS()) {
++		return "iOS";
+ 	} else if (Platform::IsLinux()) {
+ 		return "Linux";
+ 	}
+@@ -243,7 +251,9 @@ void SignalHandler(int signum, siginfo_t *info, void *ucontext) {
+ 	ReportingThreadId = nullptr;
+ }
+ 
+-bool SetSignalHandlers = Platform::IsLinux() || Platform::IsMac();
++bool SetSignalHandlers = Platform::IsLinux()
++	|| Platform::IsMac()
++	|| Platform::IsIOS();
+ bool CrashLogged = false;
+ 
+ #ifdef USE_BREAKPAD
+@@ -425,7 +435,7 @@ void CrashReportWriter::startCatching() {
+ 			false)) { // asynchronous_start
+ 	}
+ #endif // USE_BREAKPAD
+-#else
++#elif !defined Q_OS_IOS
+ 	BreakpadExceptionHandler = new google_breakpad::ExceptionHandler(
+ 		google_breakpad::MinidumpDescriptor(QFile::encodeName(_path).toStdString()),
+ 		/*FilterCallback*/ 0,
+diff --git a/base/options.cpp b/base/options.cpp
+index a4da3f61739a834698196def371b936eb03c9cc2..e7fb5d25baf54cfff7fc73eb9aec1a762f9e4f9e 100644
+--- a/base/options.cpp
++++ b/base/options.cpp
+@@ -203,6 +203,8 @@ bool BasicOption::relevant() const {
+ 	return scopeFlags & windows;
+ #elif defined Q_OS_MACOS // Q_OS_WIN
+ 	return scopeFlags & macos;
++#elif defined Q_OS_IOS // Q_OS_WIN || Q_OS_MACOS
++	return (scopeFlags == (windows | macos | linux));
+ #else // Q_OS_MACOS || Q_OS_WIN
+ 	return scopeFlags & linux;
+ #endif // Q_OS_MACOS || Q_OS_WIN
+diff --git a/base/platform/base_platform_info.h b/base/platform/base_platform_info.h
+index a0c91637a4b7e8c3fcd80ba3bd39a4dbd8e31fa3..03495a1052e73ee7a52e8a11ecfab23b68fb52e3 100644
+--- a/base/platform/base_platform_info.h
++++ b/base/platform/base_platform_info.h
+@@ -62,6 +62,8 @@ enum class OutdateReason {
+ [[nodiscard]] bool IsMac26_0OrGreater();
+ [[nodiscard]] bool MetalSupported();
+ 
++[[nodiscard]] constexpr bool IsIOS();
++
+ [[nodiscard]] constexpr bool IsLinux();
+ [[nodiscard]] bool IsX11();
+ [[nodiscard]] bool IsWayland();
+@@ -80,6 +82,8 @@ void Finish();
+ #include "base/platform/win/base_info_win.h"
+ #elif defined Q_OS_MACOS // Q_OS_WIN
+ #include "base/platform/mac/base_info_mac.h"
+-#else // Q_OS_WIN || Q_OS_MACOS
++#elif defined Q_OS_IOS // Q_OS_WIN || Q_OS_MACOS
++#include "base/platform/ios/base_info_ios.h"
++#else // Q_OS_WIN || Q_OS_MACOS || Q_OS_IOS
+ #include "base/platform/linux/base_info_linux.h"
+-#endif // else for Q_OS_WIN || Q_OS_MACOS
++#endif // else for Q_OS_WIN || Q_OS_MACOS || Q_OS_IOS
+diff --git a/base/platform/ios/base_battery_saving_ios.mm b/base/platform/ios/base_battery_saving_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..d601a54f899c6dea7cc622818428483f01fd3e9f
+--- /dev/null
++++ b/base/platform/ios/base_battery_saving_ios.mm
+@@ -0,0 +1,59 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/battery_saving.h"
++
++#include "base/weak_ptr.h"
++
++#include <crl/crl_on_main.h>
++
++#include <Foundation/Foundation.h>
++
++namespace base::Platform {
++namespace {
++
++class BatterySaving final
++	: public AbstractBatterySaving
++	, public base::has_weak_ptr {
++public:
++	explicit BatterySaving(Fn<void()> changedCallback);
++	~BatterySaving();
++
++	std::optional<bool> enabled() const override;
++
++private:
++	id _observer = nil;
++
++};
++
++BatterySaving::BatterySaving(Fn<void()> changedCallback) {
++	const auto weak = base::make_weak(this);
++	_observer = [[[NSNotificationCenter defaultCenter]
++		addObserverForName:NSProcessInfoPowerStateDidChangeNotification
++		object:nil
++		queue:nil
++		usingBlock:^(NSNotification *) {
++			crl::on_main(weak, changedCallback);
++		}] retain];
++}
++
++BatterySaving::~BatterySaving() {
++	[[NSNotificationCenter defaultCenter] removeObserver:_observer];
++	[_observer release];
++}
++
++std::optional<bool> BatterySaving::enabled() const {
++	return ([[NSProcessInfo processInfo] isLowPowerModeEnabled] == YES);
++}
++
++} // namespace
++
++std::unique_ptr<AbstractBatterySaving> CreateBatterySaving(
++		Fn<void()> changedCallback) {
++	return std::make_unique<BatterySaving>(std::move(changedCallback));
++}
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_file_utilities_ios.mm b/base/platform/ios/base_file_utilities_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..860c0370da1c3274b0775d534079d63b4c263a18
+--- /dev/null
++++ b/base/platform/ios/base_file_utilities_ios.mm
+@@ -0,0 +1,143 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/base_platform_file_utilities.h"
++
++#include "base/platform/ios/base_utilities_ios.h"
++
++#include <QtCore/QFile>
++
++#include <stdio.h>
++#include <unistd.h>
++
++namespace base::Platform {
++namespace {
++
++using namespace ::Platform;
++
++[[nodiscard]] UIWindow *ActiveWindow() {
++	UIWindow *result = nil;
++	for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
++		if (![scene isKindOfClass:[UIWindowScene class]]) {
++			continue;
++		}
++		UIWindow *window = ((UIWindowScene*)scene).keyWindow;
++		if (!window) {
++			continue;
++		} else if (scene.activationState
++			== UISceneActivationStateForegroundActive) {
++			return window;
++		}
++		result = window;
++	}
++	return result;
++}
++
++void ShareFile(NSURL *file) {
++	UIViewController *parent = ActiveWindow().rootViewController;
++	while (parent.presentedViewController
++		&& !parent.presentedViewController.isBeingDismissed) {
++		parent = parent.presentedViewController;
++	}
++	if (!parent) {
++		return;
++	}
++	UIActivityViewController *sheet = [[[UIActivityViewController alloc]
++		initWithActivityItems:@[ file ]
++		applicationActivities:nil] autorelease];
++	UIView *view = parent.view;
++	const auto bounds = view.bounds;
++	sheet.popoverPresentationController.sourceView = view;
++	sheet.popoverPresentationController.sourceRect = CGRectMake(
++		CGRectGetMidX(bounds),
++		CGRectGetMidY(bounds),
++		1,
++		1);
++	[parent presentViewController:sheet animated:YES completion:nil];
++}
++
++} // namespace
++
++void ShowInFolder(const QString &filepath) {
++	@autoreleasepool {
++
++	NSString *path = [Q2NSString(filepath) stringByStandardizingPath];
++	NSURL *file = [NSURL fileURLWithPath:path];
++	NSString *documents = [[NSSearchPathForDirectoriesInDomains(
++		NSDocumentDirectory,
++		NSUserDomainMask,
++		YES) firstObject] stringByStandardizingPath];
++	if (![path hasPrefix:[documents stringByAppendingString:@"/"]]) {
++		ShareFile(file);
++		return;
++	}
++	NSURLComponents *components = [[[NSURLComponents alloc] init] autorelease];
++	components.scheme = @"shareddocuments";
++	components.host = @"";
++	components.path = [path stringByDeletingLastPathComponent];
++	[[UIApplication sharedApplication]
++		openURL:components.URL
++		options:@{}
++		completionHandler:^(BOOL success) {
++			if (!success) {
++				ShareFile(file);
++			}
++		}];
++
++	}
++}
++
++void RemoveQuarantine(const QString &path) {
++}
++
++QString BundledResourcesPath() {
++	@autoreleasepool {
++
++	return NS2QString([[NSBundle mainBundle] resourcePath]);
++
++	}
++}
++
++QString FileNameFromUserString(QString name) {
++	return name;
++}
++
++bool DeleteDirectory(QString path) {
++	if (path.endsWith('/')) {
++		path.chop(1);
++	}
++
++	@autoreleasepool {
++
++	return [[NSFileManager defaultManager]
++		removeItemAtPath:Q2NSString(path)
++		error:nil];
++
++	}
++}
++
++QString CurrentExecutablePath(int argc, char *argv[]) {
++	@autoreleasepool {
++
++	return NS2QString([[NSBundle mainBundle] bundlePath]);
++
++	}
++}
++
++bool RenameWithOverwrite(const QString &from, const QString &to) {
++	const auto fromPath = QFile::encodeName(from);
++	const auto toPath = QFile::encodeName(to);
++	return (rename(fromPath.constData(), toPath.constData()) == 0);
++}
++
++void FlushFileData(QFile &file) {
++	file.flush();
++	if (const auto descriptor = file.handle(); descriptor >= 0) {
++		fsync(descriptor);
++	}
++}
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_global_shortcuts_ios.mm b/base/platform/ios/base_global_shortcuts_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..e469e20bf2f34bee1fd2f2d8eeb56cdaff33484e
+--- /dev/null
++++ b/base/platform/ios/base_global_shortcuts_ios.mm
+@@ -0,0 +1,33 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/base_platform_global_shortcuts.h"
++
++namespace base::Platform::GlobalShortcuts {
++
++bool Available() {
++	return false;
++}
++
++bool Allowed() {
++	return false;
++}
++
++void Start(Fn<void(GlobalShortcutKeyGeneric descriptor, bool down)> process) {
++}
++
++void Stop() {
++}
++
++QString KeyName(GlobalShortcutKeyGeneric descriptor) {
++	return QString();
++}
++
++bool IsToggleFullScreenKey(not_null<QKeyEvent*> e) {
++	return false;
++}
++
++} // namespace base::Platform::GlobalShortcuts
+diff --git a/base/platform/ios/base_haptic_ios.mm b/base/platform/ios/base_haptic_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d98f1d094b1278c5ba35324d46efe3be334ca5b
+--- /dev/null
++++ b/base/platform/ios/base_haptic_ios.mm
+@@ -0,0 +1,24 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/base_platform_haptic.h"
++
++#include <UIKit/UIKit.h>
++
++namespace base::Platform {
++
++void Haptic() {
++	static UIImpactFeedbackGenerator *generator
++		= [[UIImpactFeedbackGenerator alloc]
++			initWithStyle:UIImpactFeedbackStyleLight];
++	[generator impactOccurred];
++}
++
++bool IsSwipeBackEnabled() {
++	return true;
++}
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_info_ios.h b/base/platform/ios/base_info_ios.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..58a6fdc1205bddb63f3ae27bf76309659c2d7749
+--- /dev/null
++++ b/base/platform/ios/base_info_ios.h
+@@ -0,0 +1,47 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "base/platform/base_platform_info.h"
++
++namespace Platform {
++
++inline OutdateReason WhySystemBecomesOutdated() {
++	return OutdateReason::IsOld;
++}
++
++inline constexpr bool IsIOS() {
++	return true;
++}
++
++inline constexpr bool IsWindows() { return false; }
++inline constexpr bool IsWindows32Bit() { return false; }
++inline constexpr bool IsWindows64Bit() { return false; }
++inline constexpr bool IsWindowsARM64() { return false; }
++inline constexpr bool IsWindowsStoreBuild() { return false; }
++inline bool IsWindows7OrGreater() { return false; }
++inline bool IsWindows8OrGreater() { return false; }
++inline bool IsWindows8Point1OrGreater() { return false; }
++inline bool IsWindows10OrGreater() { return false; }
++inline bool IsWindows11OrGreater() { return false; }
++inline constexpr bool IsMac() { return false; }
++inline constexpr bool IsMacStoreBuild() { return false; }
++inline bool IsMac10_12OrGreater() { return false; }
++inline bool IsMac10_13OrGreater() { return false; }
++inline bool IsMac10_14OrGreater() { return false; }
++inline bool IsMac10_15OrGreater() { return false; }
++inline bool IsMac11_0OrGreater() { return false; }
++inline bool IsMac26_0OrGreater() { return false; }
++inline constexpr bool IsLinux() { return false; }
++inline bool IsX11() { return false; }
++inline bool IsWayland() { return false; }
++inline bool IsXwayland() { return false; }
++inline QString GetLibcName() { return QString(); }
++inline QString GetLibcVersion() { return QString(); }
++inline QString GetWindowManager() { return QString(); }
++
++} // namespace Platform
+diff --git a/base/platform/ios/base_info_ios.mm b/base/platform/ios/base_info_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..a60eae690be91ce6c9cd6a1fa74f0f663eeecf0f
+--- /dev/null
++++ b/base/platform/ios/base_info_ios.mm
+@@ -0,0 +1,151 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/ios/base_info_ios.h"
++
++#include "base/platform/ios/base_utilities_ios.h"
++
++#include <QtCore/QDate>
++#include <QtCore/QJsonObject>
++#include <QtCore/QOperatingSystemVersion>
++
++#include <Metal/Metal.h>
++#include <sys/utsname.h>
++
++namespace Platform {
++namespace {
++
++struct DeviceName {
++	const char *identifier = nullptr;
++	const char *name = nullptr;
++};
++
++constexpr DeviceName kDeviceNames[] = {
++	{ "iPhone11,2", "iPhone XS" },
++	{ "iPhone11,4", "iPhone XS Max" },
++	{ "iPhone11,6", "iPhone XS Max" },
++	{ "iPhone11,8", "iPhone XR" },
++	{ "iPhone12,1", "iPhone 11" },
++	{ "iPhone12,3", "iPhone 11 Pro" },
++	{ "iPhone12,5", "iPhone 11 Pro Max" },
++	{ "iPhone12,8", "iPhone SE (2nd generation)" },
++	{ "iPhone13,1", "iPhone 12 mini" },
++	{ "iPhone13,2", "iPhone 12" },
++	{ "iPhone13,3", "iPhone 12 Pro" },
++	{ "iPhone13,4", "iPhone 12 Pro Max" },
++	{ "iPhone14,2", "iPhone 13 Pro" },
++	{ "iPhone14,3", "iPhone 13 Pro Max" },
++	{ "iPhone14,4", "iPhone 13 mini" },
++	{ "iPhone14,5", "iPhone 13" },
++	{ "iPhone14,6", "iPhone SE (3rd generation)" },
++	{ "iPhone14,7", "iPhone 14" },
++	{ "iPhone14,8", "iPhone 14 Plus" },
++	{ "iPhone15,2", "iPhone 14 Pro" },
++	{ "iPhone15,3", "iPhone 14 Pro Max" },
++	{ "iPhone15,4", "iPhone 15" },
++	{ "iPhone15,5", "iPhone 15 Plus" },
++	{ "iPhone16,1", "iPhone 15 Pro" },
++	{ "iPhone16,2", "iPhone 15 Pro Max" },
++	{ "iPhone17,1", "iPhone 16 Pro" },
++	{ "iPhone17,2", "iPhone 16 Pro Max" },
++	{ "iPhone17,3", "iPhone 16" },
++	{ "iPhone17,4", "iPhone 16 Plus" },
++	{ "iPhone17,5", "iPhone 16e" },
++	{ "iPhone18,1", "iPhone 17 Pro" },
++	{ "iPhone18,2", "iPhone 17 Pro Max" },
++	{ "iPhone18,3", "iPhone 17" },
++	{ "iPhone18,4", "iPhone Air" },
++	{ "iPhone18,5", "iPhone 17e" },
++};
++
++[[nodiscard]] QByteArray DeviceIdentifier() {
++	const auto simulated = qgetenv("SIMULATOR_MODEL_IDENTIFIER");
++	if (!simulated.isEmpty()) {
++		return simulated;
++	}
++	auto info = utsname();
++	return (uname(&info) == 0) ? QByteArray(info.machine) : QByteArray();
++}
++
++} // namespace
++
++QString DeviceModelPretty() {
++	static const auto result = [] {
++		const auto identifier = DeviceIdentifier();
++		for (const auto &device : kDeviceNames) {
++			if (identifier == device.identifier) {
++				return QString::fromLatin1(device.name);
++			}
++		}
++		return identifier.startsWith("iPad") ? u"iPad"_q : u"iPhone"_q;
++	}();
++	return result;
++}
++
++QString SystemVersionPretty() {
++	const auto current = QOperatingSystemVersion::current();
++	const auto patch = current.microVersion();
++	return u"iOS %1.%2"_q.arg(
++		current.majorVersion()
++	).arg(
++		current.minorVersion()
++	) + ((patch > 0) ? u".%1"_q.arg(patch) : QString());
++}
++
++QString SystemCountry() {
++	@autoreleasepool {
++
++	return NS2QString([[NSLocale currentLocale]
++		objectForKey:NSLocaleCountryCode]);
++
++	}
++}
++
++QString SystemLanguage() {
++	@autoreleasepool {
++
++	NSLocale *locale = [NSLocale currentLocale];
++	for (NSLocaleKey key in @[
++			NSLocaleCollatorIdentifier,
++			NSLocaleIdentifier,
++			NSLocaleLanguageCode]) {
++		if (NSString *value = [locale objectForKey:key]) {
++			return NS2QString(value);
++		}
++	}
++	return QString();
++
++	}
++}
++
++QDate WhenSystemBecomesOutdated() {
++	return QDate();
++}
++
++int AutoUpdateVersion() {
++	return 1;
++}
++
++QString AutoUpdateKey() {
++	return u"ios"_q;
++}
++
++bool MetalSupported() {
++	static const auto result = [] {
++		const auto device = MTLCreateSystemDefaultDevice();
++		[device release];
++		return (device != nil);
++	}();
++	return result;
++}
++
++void Start(QJsonObject settings) {
++}
++
++void Finish() {
++}
++
++} // namespace Platform
+diff --git a/base/platform/ios/base_last_input_ios.mm b/base/platform/ios/base_last_input_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..108a3154e111d9c71e1a9694fe691c35f162fb63
+--- /dev/null
++++ b/base/platform/ios/base_last_input_ios.mm
+@@ -0,0 +1,15 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/base_platform_last_input.h"
++
++namespace base::Platform {
++
++std::optional<crl::time> LastUserInputTime() {
++	return std::nullopt;
++}
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_layout_switch_ios.mm b/base/platform/ios/base_layout_switch_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..87be03e77aaa5e4a6290605eb24a2dcf0af6cd3d
+--- /dev/null
++++ b/base/platform/ios/base_layout_switch_ios.mm
+@@ -0,0 +1,15 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/base_platform_layout_switch.h"
++
++namespace base::Platform {
++
++bool SwitchKeyboardLayoutToEnglish() {
++	return false;
++}
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_network_reachability_ios.mm b/base/platform/ios/base_network_reachability_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..400a40a893ed3791ccae85e6360f7f8238efa660
+--- /dev/null
++++ b/base/platform/ios/base_network_reachability_ios.mm
+@@ -0,0 +1,61 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/base_platform_network_reachability.h"
++
++#include "base/weak_ptr.h"
++
++#include <crl/crl_on_main.h>
++
++#include <Network/Network.h>
++
++namespace base::Platform {
++namespace {
++
++class PathReachability final
++	: public NetworkReachability
++	, public base::has_weak_ptr {
++public:
++	PathReachability();
++	~PathReachability();
++
++	rpl::producer<bool> availableValue() const override;
++
++private:
++	const nw_path_monitor_t _monitor;
++	rpl::variable<bool> _available = true;
++
++};
++
++PathReachability::PathReachability() : _monitor(nw_path_monitor_create()) {
++	const auto weak = base::make_weak(this);
++	nw_path_monitor_set_queue(_monitor, dispatch_get_main_queue());
++	nw_path_monitor_set_update_handler(_monitor, ^(nw_path_t path) {
++		const auto available = (nw_path_get_status(path)
++			!= nw_path_status_unsatisfied);
++		crl::on_main(weak, [=] {
++			_available = available;
++		});
++	});
++	nw_path_monitor_start(_monitor);
++}
++
++PathReachability::~PathReachability() {
++	nw_path_monitor_cancel(_monitor);
++	nw_release(_monitor);
++}
++
++rpl::producer<bool> PathReachability::availableValue() const {
++	return _available.value();
++}
++
++} // namespace
++
++std::unique_ptr<NetworkReachability> NetworkReachability::Create() {
++	return std::make_unique<PathReachability>();
++}
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_power_save_blocker_ios.mm b/base/platform/ios/base_power_save_blocker_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce92e089041b12d8a1485163b5efcf6c57dcb20f
+--- /dev/null
++++ b/base/platform/ios/base_power_save_blocker_ios.mm
+@@ -0,0 +1,40 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/base_platform_power_save_blocker.h"
++
++#include <crl/crl_on_main.h>
++
++#include <QtGui/QWindow>
++
++#include <UIKit/UIKit.h>
++
++namespace base::Platform {
++namespace {
++
++void SetIdleTimerDisabled(PowerSaveBlockType type, bool disabled) {
++	if (type != PowerSaveBlockType::PreventDisplaySleep) {
++		return;
++	}
++	crl::on_main([=] {
++		[UIApplication sharedApplication].idleTimerDisabled = disabled;
++	});
++}
++
++} // namespace
++
++void BlockPowerSave(
++		PowerSaveBlockType type,
++		const QString &description,
++		QPointer<QWindow> window) {
++	SetIdleTimerDisabled(type, true);
++}
++
++void UnblockPowerSave(PowerSaveBlockType type, QPointer<QWindow> window) {
++	SetIdleTimerDisabled(type, false);
++}
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_process_ios.mm b/base/platform/ios/base_process_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..a773b2185740974f2bed2aa38b4574a339c23d29
+--- /dev/null
++++ b/base/platform/ios/base_process_ios.mm
+@@ -0,0 +1,20 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/base_platform_process.h"
++
++#include <UIKit/UIKit.h>
++
++namespace base::Platform {
++
++void ActivateProcessWindow(int64 pid, WId windowId) {
++}
++
++void ActivateThisProcessWindow(WId windowId) {
++	[reinterpret_cast<UIView*>(windowId).window makeKeyWindow];
++}
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_screen_reader_state_ios.h b/base/platform/ios/base_screen_reader_state_ios.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ca9f0712744ec94cf14f00b3a14ef424bd0b37e
+--- /dev/null
++++ b/base/platform/ios/base_screen_reader_state_ios.h
+@@ -0,0 +1,27 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "base/screen_reader_state.h"
++
++namespace base::Platform {
++
++class IosScreenReaderState final : public ScreenReaderState {
++public:
++	IosScreenReaderState();
++	~IosScreenReaderState() override;
++
++	bool active() const override;
++	rpl::producer<bool> activeValue() const override;
++
++private:
++	rpl::variable<bool> _isActive;
++	void *_observer = nullptr;
++
++};
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_screen_reader_state_ios.mm b/base/platform/ios/base_screen_reader_state_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..1641336b2603401ae7df2445b57ee2aaa9659ba5
+--- /dev/null
++++ b/base/platform/ios/base_screen_reader_state_ios.mm
+@@ -0,0 +1,42 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/ios/base_screen_reader_state_ios.h"
++
++#include "base/integration.h"
++
++#include <UIKit/UIKit.h>
++
++namespace base::Platform {
++
++IosScreenReaderState::IosScreenReaderState()
++: _isActive(UIAccessibilityIsVoiceOverRunning()) {
++	_observer = [[[NSNotificationCenter defaultCenter]
++		addObserverForName:UIAccessibilityVoiceOverStatusDidChangeNotification
++		object:nil
++		queue:[NSOperationQueue mainQueue]
++		usingBlock:^(NSNotification *) {
++			Integration::Instance().enterFromEventLoop([&] {
++				_isActive = UIAccessibilityIsVoiceOverRunning();
++			});
++		}] retain];
++}
++
++IosScreenReaderState::~IosScreenReaderState() {
++	id observer = static_cast<id>(_observer);
++	[[NSNotificationCenter defaultCenter] removeObserver:observer];
++	[observer release];
++}
++
++bool IosScreenReaderState::active() const {
++	return _isActive.current();
++}
++
++rpl::producer<bool> IosScreenReaderState::activeValue() const {
++	return _isActive.value();
++}
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_system_media_controls_ios.mm b/base/platform/ios/base_system_media_controls_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..85ba8b1f6d45a1ecf88540e6578f43128b21e5c7
+--- /dev/null
++++ b/base/platform/ios/base_system_media_controls_ios.mm
+@@ -0,0 +1,328 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/base_platform_system_media_controls.h"
++
++#include "base/integration.h"
++#include "base/platform/ios/base_utilities_ios.h"
++
++#include <MediaPlayer/MediaPlayer.h>
++
++namespace base::Platform {
++namespace {
++
++using namespace ::Platform;
++
++constexpr auto kSkipSeconds = 15;
++
++using Command = SystemMediaControls::Command;
++using Handler = MPRemoteCommandHandlerStatus(^)(MPRemoteCommandEvent*);
++
++struct Subscription {
++	MPRemoteCommand *command = nil;
++	id target = nil;
++};
++
++} // namespace
++
++struct SystemMediaControls::Private {
++	Private();
++	~Private();
++
++	void subscribe();
++	void unsubscribe();
++	void subscribe(MPRemoteCommand *command, Handler handler);
++	void subscribe(MPRemoteCommand *command, Command request);
++	void applyEnabled();
++	void applyRate();
++
++	[[nodiscard]] float64 duration() const;
++
++	NSMutableDictionary * const info;
++	std::vector<Subscription> subscriptions;
++	rpl::event_stream<Command> commandRequests;
++	rpl::event_stream<float64> seekRequests;
++	rpl::event_stream<> updatePositionRequests;
++	float64 playbackRate = 1.;
++	PlaybackStatus status = PlaybackStatus::Stopped;
++	bool enabled = false;
++	bool nextEnabled = false;
++	bool previousEnabled = false;
++	bool playPauseEnabled = false;
++	bool stopEnabled = false;
++	bool seekEnabled = false;
++};
++
++SystemMediaControls::Private::Private()
++: info([[NSMutableDictionary alloc] init]) {
++	applyEnabled();
++}
++
++SystemMediaControls::Private::~Private() {
++	unsubscribe();
++	[info release];
++}
++
++void SystemMediaControls::Private::subscribe(
++		MPRemoteCommand *command,
++		Handler handler) {
++	subscriptions.push_back({
++		.command = command,
++		.target = [[command addTargetWithHandler:handler] retain],
++	});
++}
++
++void SystemMediaControls::Private::subscribe(
++		MPRemoteCommand *command,
++		Command request) {
++	subscribe(command, ^(MPRemoteCommandEvent *) {
++		Integration::Instance().enterFromEventLoop([&] {
++			commandRequests.fire_copy(request);
++		});
++		return MPRemoteCommandHandlerStatusSuccess;
++	});
++}
++
++void SystemMediaControls::Private::subscribe() {
++	MPRemoteCommandCenter *center = [MPRemoteCommandCenter
++		sharedCommandCenter];
++	center.skipForwardCommand.preferredIntervals = @[ @(kSkipSeconds) ];
++	center.skipBackwardCommand.preferredIntervals = @[ @(kSkipSeconds) ];
++
++	subscribe(center.pauseCommand, Command::Pause);
++	subscribe(center.playCommand, Command::Play);
++	subscribe(center.stopCommand, Command::Stop);
++	subscribe(center.togglePlayPauseCommand, Command::PlayPause);
++	subscribe(center.nextTrackCommand, Command::Next);
++	subscribe(center.previousTrackCommand, Command::Previous);
++	subscribe(center.skipForwardCommand, Command::SkipForward);
++	subscribe(center.skipBackwardCommand, Command::SkipBackward);
++	subscribe(
++		center.changePlaybackPositionCommand,
++		^(MPRemoteCommandEvent *event) {
++			const auto position = static_cast<
++				MPChangePlaybackPositionCommandEvent*>(event).positionTime;
++			Integration::Instance().enterFromEventLoop([&] {
++				seekRequests.fire_copy(position);
++			});
++			return MPRemoteCommandHandlerStatusSuccess;
++		});
++}
++
++void SystemMediaControls::Private::unsubscribe() {
++	for (const auto &entry : base::take(subscriptions)) {
++		[entry.command removeTarget:entry.target];
++		[entry.target release];
++	}
++}
++
++void SystemMediaControls::Private::applyEnabled() {
++	MPRemoteCommandCenter *center = [MPRemoteCommandCenter
++		sharedCommandCenter];
++	const auto playPause = enabled && playPauseEnabled;
++	const auto seek = enabled && seekEnabled;
++	const auto skip = seek && !nextEnabled && !previousEnabled;
++	center.pauseCommand.enabled = playPause;
++	center.playCommand.enabled = playPause;
++	center.togglePlayPauseCommand.enabled = playPause;
++	center.stopCommand.enabled = enabled && stopEnabled;
++	center.nextTrackCommand.enabled = enabled && nextEnabled;
++	center.previousTrackCommand.enabled = enabled && previousEnabled;
++	center.changePlaybackPositionCommand.enabled = seek;
++	center.skipForwardCommand.enabled = skip;
++	center.skipBackwardCommand.enabled = skip;
++}
++
++void SystemMediaControls::Private::applyRate() {
++	const auto rate = (status == PlaybackStatus::Playing)
++		? playbackRate
++		: 0.;
++	info[MPNowPlayingInfoPropertyPlaybackRate] = @(rate);
++}
++
++float64 SystemMediaControls::Private::duration() const {
++	return [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
++}
++
++SystemMediaControls::SystemMediaControls()
++: _private(std::make_unique<Private>()) {
++}
++
++SystemMediaControls::~SystemMediaControls() {
++	setEnabled(false);
++}
++
++bool SystemMediaControls::init() {
++	clearMetadata();
++	updateDisplay();
++	return true;
++}
++
++void SystemMediaControls::setApplicationName(const QString &name) {
++}
++
++void SystemMediaControls::setEnabled(bool enabled) {
++	if (_private->enabled == enabled) {
++		return;
++	}
++	_private->enabled = enabled;
++	if (enabled) {
++		_private->subscribe();
++	} else {
++		_private->unsubscribe();
++	}
++	_private->applyEnabled();
++	updateDisplay();
++}
++
++void SystemMediaControls::setIsNextEnabled(bool value) {
++	_private->nextEnabled = value;
++	_private->applyEnabled();
++}
++
++void SystemMediaControls::setIsPreviousEnabled(bool value) {
++	_private->previousEnabled = value;
++	_private->applyEnabled();
++}
++
++void SystemMediaControls::setIsPlayPauseEnabled(bool value) {
++	_private->playPauseEnabled = value;
++	_private->applyEnabled();
++}
++
++void SystemMediaControls::setIsStopEnabled(bool value) {
++	_private->stopEnabled = value;
++	_private->applyEnabled();
++}
++
++void SystemMediaControls::setIsSeekEnabled(bool value) {
++	_private->seekEnabled = value;
++	_private->applyEnabled();
++}
++
++void SystemMediaControls::setPlaybackStatus(PlaybackStatus status) {
++	_private->status = status;
++	_private->applyRate();
++	updateDisplay();
++}
++
++void SystemMediaControls::setLoopStatus(LoopStatus status) {
++}
++
++void SystemMediaControls::setShuffle(bool value) {
++}
++
++void SystemMediaControls::setTitle(const QString &title) {
++	_private->info[MPMediaItemPropertyTitle] = Q2NSString(title);
++}
++
++void SystemMediaControls::setArtist(const QString &artist) {
++	_private->info[MPMediaItemPropertyArtist] = Q2NSString(artist);
++}
++
++void SystemMediaControls::setThumbnail(const QImage &thumbnail) {
++	UIImage *image = Q2UIImage(thumbnail);
++	if (!image) {
++		return;
++	}
++	_private->info[MPMediaItemPropertyArtwork]
++		= [[[MPMediaItemArtwork alloc]
++			initWithBoundsSize:image.size
++			requestHandler:^UIImage *(CGSize) {
++				return image;
++			}] autorelease];
++	updateDisplay();
++}
++
++void SystemMediaControls::setDuration(int duration) {
++	_private->info[MPMediaItemPropertyPlaybackDuration]
++		= @(duration / 1000.);
++}
++
++void SystemMediaControls::setPosition(int position) {
++	_private->info[MPNowPlayingInfoPropertyElapsedPlaybackTime]
++		= @(position / 1000.);
++}
++
++void SystemMediaControls::setPlaybackRate(float64 rate) {
++	_private->playbackRate = rate;
++	if (_private->status == PlaybackStatus::Playing) {
++		_private->applyRate();
++		updateDisplay();
++	}
++}
++
++void SystemMediaControls::setPlaybackRateRange(
++		float64 minimum,
++		float64 maximum) {
++}
++
++void SystemMediaControls::setVolume(float64 volume) {
++}
++
++void SystemMediaControls::clearThumbnail() {
++	[_private->info removeObjectForKey:MPMediaItemPropertyArtwork];
++	updateDisplay();
++}
++
++void SystemMediaControls::clearMetadata() {
++	NSMutableDictionary *info = _private->info;
++	info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @0;
++	info[MPMediaItemPropertyPlaybackDuration] = @0;
++	info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @1;
++	info[MPMediaItemPropertyTitle] = @"";
++	info[MPMediaItemPropertyArtist] = @"";
++	info[MPNowPlayingInfoPropertyMediaType]
++		= @(MPNowPlayingInfoMediaTypeAudio);
++	_private->applyRate();
++}
++
++void SystemMediaControls::updateDisplay() {
++	_private->updatePositionRequests.fire({});
++	[MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo
++		= _private->enabled ? _private->info : nil;
++}
++
++auto SystemMediaControls::commandRequests() const
++-> rpl::producer<SystemMediaControls::Command> {
++	return _private->commandRequests.events();
++}
++
++rpl::producer<float64> SystemMediaControls::seekRequests() const {
++	return _private->seekRequests.events(
++	) | rpl::filter([=] {
++		return (_private->duration() > 0.);
++	}) | rpl::map([=](float64 position) {
++		return position / _private->duration();
++	});
++}
++
++auto SystemMediaControls::playbackRateChangeRequests() const
++-> rpl::producer<float64> {
++	return rpl::never<float64>();
++}
++
++rpl::producer<float64> SystemMediaControls::volumeChangeRequests() const {
++	return rpl::never<float64>();
++}
++
++rpl::producer<> SystemMediaControls::updatePositionRequests() const {
++	return _private->updatePositionRequests.events();
++}
++
++bool SystemMediaControls::seekingSupported() const {
++	return true;
++}
++
++bool SystemMediaControls::volumeSupported() const {
++	return false;
++}
++
++bool SystemMediaControls::Supported() {
++	return true;
++}
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_system_unlock_ios.mm b/base/platform/ios/base_system_unlock_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..b91a040f97e0038e3c6a1c4ad6bc12b8b088d9bd
+--- /dev/null
++++ b/base/platform/ios/base_system_unlock_ios.mm
+@@ -0,0 +1,77 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/system_unlock.h"
++
++#include "base/platform/ios/base_utilities_ios.h"
++
++#include <LocalAuthentication/LocalAuthentication.h>
++
++namespace base {
++namespace {
++
++[[nodiscard]] bool Available(LAContext *context, LAPolicy policy) {
++	return [context canEvaluatePolicy:policy error:nil];
++}
++
++[[nodiscard]] SystemUnlockAvailability LookupAvailability(
++		bool lookupDetails) {
++	LAContext *context = [[LAContext alloc] init];
++	const auto result = SystemUnlockAvailability{
++		.known = true,
++		.available = Available(
++			context,
++			LAPolicyDeviceOwnerAuthentication),
++		.withBiometrics = lookupDetails && Available(
++			context,
++			LAPolicyDeviceOwnerAuthenticationWithBiometrics),
++	};
++	[context release];
++	return result;
++}
++
++} // namespace
++
++rpl::producer<SystemUnlockAvailability> SystemUnlockStatus(
++		bool lookupDetails) {
++	static auto result = rpl::variable<SystemUnlockAvailability>();
++
++	auto refreshed = LookupAvailability(lookupDetails);
++	if (!lookupDetails) {
++		const auto now = result.current();
++		refreshed.withBiometrics = now.available && now.withBiometrics;
++	}
++	result = refreshed;
++
++	return result.value();
++}
++
++void SuggestSystemUnlock(
++		not_null<QWidget*> parent,
++		const QString &text,
++		Fn<void(SystemUnlockResult)> done) {
++	LAContext *context = [[[LAContext alloc] init] autorelease];
++	NSString *reason = ::Platform::Q2NSString(text);
++	if (!Available(context, LAPolicyDeviceOwnerAuthentication)) {
++		done(SystemUnlockResult::Cancelled);
++		return;
++	}
++	[context
++		evaluatePolicy:LAPolicyDeviceOwnerAuthentication
++		localizedReason:reason
++		reply:^(BOOL success, NSError *error) {
++			[context invalidate];
++			if (success) {
++				done(SystemUnlockResult::Success);
++			} else if (error.code == LAErrorBiometryLockout) {
++				done(SystemUnlockResult::FloodError);
++			} else {
++				done(SystemUnlockResult::Cancelled);
++			}
++		}];
++}
++
++} // namespace base
+diff --git a/base/platform/ios/base_url_scheme_ios.mm b/base/platform/ios/base_url_scheme_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6515b4b424f4c4459e52cb8a56afaa9eeea0c8e
+--- /dev/null
++++ b/base/platform/ios/base_url_scheme_ios.mm
+@@ -0,0 +1,35 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "base/platform/base_platform_url_scheme.h"
++
++#include "base/platform/ios/base_utilities_ios.h"
++
++namespace base::Platform {
++
++bool CheckUrlScheme(const UrlSchemeDescriptor &descriptor) {
++	@autoreleasepool {
++
++	NSString *protocol = ::Platform::Q2NSString(descriptor.protocol);
++	NSArray *types = [[NSBundle mainBundle]
++		objectForInfoDictionaryKey:@"CFBundleURLTypes"];
++	for (NSDictionary *type in types) {
++		if ([type[@"CFBundleURLSchemes"] containsObject:protocol]) {
++			return true;
++		}
++	}
++	return false;
++
++	}
++}
++
++void RegisterUrlScheme(const UrlSchemeDescriptor &descriptor) {
++}
++
++void UnregisterUrlScheme(const UrlSchemeDescriptor &descriptor) {
++}
++
++} // namespace base::Platform
+diff --git a/base/platform/ios/base_utilities_ios.h b/base/platform/ios/base_utilities_ios.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..69c5eeec37f87fef98fbb193682257e1e872c557
+--- /dev/null
++++ b/base/platform/ios/base_utilities_ios.h
+@@ -0,0 +1,41 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include <QtGui/QImage>
++#include <UIKit/UIKit.h>
++
++namespace Platform {
++
++inline NSString *Q2NSString(QStringView str) {
++	return [NSString
++		stringWithCharacters:reinterpret_cast<const unichar*>(str.utf16())
++		length:str.size()];
++}
++
++inline NSString *Q2NSString(const QString &str) {
++	return Q2NSString(QStringView(str));
++}
++
++inline QString NS2QString(NSString *str) {
++	return QString::fromNSString(str);
++}
++
++inline UIImage *Q2UIImage(const QImage &image) {
++	CGImageRef cgImage = image.toCGImage();
++	if (!cgImage) {
++		return nil;
++	}
++	UIImage *result = [UIImage
++		imageWithCGImage:cgImage
++		scale:image.devicePixelRatio()
++		orientation:UIImageOrientationUp];
++	CGImageRelease(cgImage);
++	return result;
++}
++
++} // namespace Platform
+diff --git a/base/platform/linux/base_info_linux.h b/base/platform/linux/base_info_linux.h
+index aa28bf11a9accd9bf2806b30796eb5b0f88d9d79..03c0342d1fe83cf386500fd354610d44b61ff0d8 100644
+--- a/base/platform/linux/base_info_linux.h
++++ b/base/platform/linux/base_info_linux.h
+@@ -37,5 +37,6 @@ inline bool IsMac10_15OrGreater() { return false; }
+ inline bool IsMac11_0OrGreater() { return false; }
+ inline bool IsMac26_0OrGreater() { return false; }
+ inline bool MetalSupported() { return false; }
++inline constexpr bool IsIOS() { return false; }
+ 
+ } // namespace Platform
+diff --git a/base/platform/mac/base_info_mac.h b/base/platform/mac/base_info_mac.h
+index f05e2b341ac6a78c26fd48b5141d7b627a77f59e..54dad2c345009a7cd4c7949e66ed5b6b9fa77848 100644
+--- a/base/platform/mac/base_info_mac.h
++++ b/base/platform/mac/base_info_mac.h
+@@ -36,6 +36,7 @@ inline bool IsWindows8OrGreater() { return false; }
+ inline bool IsWindows8Point1OrGreater() { return false; }
+ inline bool IsWindows10OrGreater() { return false; }
+ inline bool IsWindows11OrGreater() { return false; }
++inline constexpr bool IsIOS() { return false; }
+ inline constexpr bool IsLinux() { return false; }
+ inline bool IsX11() { return false; }
+ inline bool IsWayland() { return false; }
+diff --git a/base/platform/win/base_info_win.h b/base/platform/win/base_info_win.h
+index 4f5c0ff8d23678b790eb617e0aef4cac28b149d3..b208ef2ed33dd810ade4e8ffc6aa181701769d0e 100644
+--- a/base/platform/win/base_info_win.h
++++ b/base/platform/win/base_info_win.h
+@@ -59,6 +59,7 @@ inline bool IsMac10_15OrGreater() { return false; }
+ inline bool IsMac11_0OrGreater() { return false; }
+ inline bool IsMac26_0OrGreater() { return false; }
+ inline bool MetalSupported() { return false; }
++inline constexpr bool IsIOS() { return false; }
+ inline constexpr bool IsLinux() { return false; }
+ inline bool IsX11() { return false; }
+ inline bool IsWayland() { return false; }
+diff --git a/base/screen_reader_state.cpp b/base/screen_reader_state.cpp
+index 1bdc167e97ff1010c19199c66dc3bc7e760fc20c..f0da11c368d396f27d0453b6f336c988ead2d6b2 100644
+--- a/base/screen_reader_state.cpp
++++ b/base/screen_reader_state.cpp
+@@ -4,6 +4,8 @@
+ #include "base/platform/mac/base_screen_reader_state_mac.h"
+ #elif defined(Q_OS_WIN) // Q_OS_MACOS
+ #include "base/platform/win/base_screen_reader_state_win.h"
++#elif defined(Q_OS_IOS) // Q_OS_MACOS || Q_OS_WIN
++#include "base/platform/ios/base_screen_reader_state_ios.h"
+ #else
+ #include "base/platform/linux/base_screen_reader_state_linux.h"
+ #endif // Q_OS_MACOS || Q_OS_WIN
+@@ -17,13 +19,15 @@ ScreenReaderState *ScreenReaderState::Instance() {
+ 	static auto instance = Platform::MacScreenReaderState();
+ #elif defined(Q_OS_WIN) // Q_OS_MACOS
+ 	static auto instance = Platform::WinScreenReaderState();
++#elif defined(Q_OS_IOS) // Q_OS_MACOS || Q_OS_WIN
++	static auto instance = Platform::IosScreenReaderState();
+ #else // Q_OS_MACOS || Q_OS_WIN
+ 	static auto instance = Platform::LinuxScreenReaderState();
+ #endif // Q_OS_MACOS || Q_OS_WIN
+ 	return &instance;
+ }
+ 
+-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
++#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN) && !defined(Q_OS_IOS)
+ 
+ GeneralScreenReaderState::GeneralScreenReaderState()
+ : _isActive(QAccessible::isActive()) {
+@@ -46,6 +50,6 @@ rpl::producer<bool> GeneralScreenReaderState::activeValue() const {
+ 	return _isActive.value();
+ }
+ 
+-#endif // !Q_OS_MACOS && !Q_OS_WIN
++#endif // !Q_OS_MACOS && !Q_OS_WIN && !Q_OS_IOS
+ 
+ } // namespace base
+diff --git a/base/screen_reader_state.h b/base/screen_reader_state.h
+index 751dc4cf41b91afdd260a1d7b8f174b009c6e495..0b4f261e36c820c33af9dd705a96a243f6fb3150 100644
+--- a/base/screen_reader_state.h
++++ b/base/screen_reader_state.h
+@@ -2,7 +2,7 @@
+ 
+ #include "base/basic_types.h"
+ 
+-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
++#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN) && !defined(Q_OS_IOS)
+ #include <QAccessible>
+ #endif
+ 
+@@ -23,7 +23,7 @@ protected:
+ 
+ };
+ 
+-#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
++#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN) && !defined(Q_OS_IOS)
+ class GeneralScreenReaderState final
+ 	: public ScreenReaderState
+ 	, public QAccessible::ActivationObserver {
+diff --git a/base/single_instance.cpp b/base/single_instance.cpp
+index b8af9436d080825d4a473928cec75ccae459c9fa..00ca18ea874528dcf5d801eb91708c56263037a3 100644
+--- a/base/single_instance.cpp
++++ b/base/single_instance.cpp
+@@ -57,6 +57,9 @@ void SingleInstance::start(
+ 		Fn<void()> primary,
+ 		Fn<void()> secondary,
+ 		Fn<void()> fail) {
++#ifdef Q_OS_IOS
++	primary();
++#else // Q_OS_IOS
+ 	const auto handleError = [=](QLocalSocket::LocalSocketError error) {
+ 		clearSocket();
+ 		QObject::connect(
+@@ -80,6 +83,7 @@ void SingleInstance::start(
+ 	_lockFile.setFileName(path + "_single_instance.tmp");
+ 	_name = NameForPath(uniqueApplicationName, path);
+ 	_socket.connectToServer(_name);
++#endif // Q_OS_IOS
+ }
+ 
+ SingleInstance::~SingleInstance() {
+diff --git a/base/unixtime.cpp b/base/unixtime.cpp
+index ac04a9af346c170c9361f393a955b5dfdebd4460..9b8601e9fa96e12cf748d80c392191da8115cd5f 100644
+--- a/base/unixtime.cpp
++++ b/base/unixtime.cpp
+@@ -11,7 +11,7 @@
+ 
+ #ifdef Q_OS_WIN
+ #include <windows.h>
+-#elif defined Q_OS_MACOS
++#elif defined Q_OS_MACOS || defined Q_OS_IOS
+ #include <mach/mach_time.h>
+ #else
+ #include <time.h>
+@@ -57,7 +57,7 @@ MsgIdManager GlobalMsgIdManager;
+ 	LARGE_INTEGER li;
+ 	QueryPerformanceFrequency(&li);
+ 	return float64(0xFFFF0000L) / float64(li.QuadPart);
+-#elif defined Q_OS_MACOS // Q_OS_WIN
++#elif defined Q_OS_MACOS || defined Q_OS_IOS // Q_OS_WIN
+ 	mach_timebase_info_data_t tb = { 0, 0 };
+ 	mach_timebase_info(&tb);
+ 	const auto frequency = (float64(tb.numer) / tb.denom) / 1000000.;
+@@ -74,6 +74,8 @@ MsgIdManager GlobalMsgIdManager;
+ 	return li.QuadPart;
+ #elif defined Q_OS_MACOS // Q_OS_WIN
+ 	return mach_absolute_time();
++#elif defined Q_OS_IOS // Q_OS_WIN || Q_OS_MACOS
++	return mach_continuous_time();
+ #else // Q_OS_MACOS || Q_OS_WIN
+ 	timespec ts;
+ 	clock_gettime(CLOCK_MONOTONIC, &ts);

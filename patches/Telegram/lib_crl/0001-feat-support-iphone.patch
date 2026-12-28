@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 08:35:08 +0300
+Subject: [PATCH] feat: support iphone
+
+---
+ CMakeLists.txt           |  3 ++-
+ crl/ios/crl_time_ios.cpp | 46 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 48 insertions(+), 1 deletion(-)
+ create mode 100644 crl/ios/crl_time_ios.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f0e1ce3e858c93cea1bb72434b00942265645209..17631144df3edd5bed4a579e0518c545e251d94b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -34,6 +34,7 @@ PRIVATE
+     crl/dispatch/crl_dispatch_queue.h
+     crl/dispatch/crl_dispatch_semaphore.cpp
+     crl/dispatch/crl_dispatch_semaphore.h
++    crl/ios/crl_time_ios.cpp
+     crl/mac/crl_mac_time.cpp
+     crl/linux/crl_linux_time.cpp
+     crl/qt/crl_qt_async.h
+@@ -70,7 +71,7 @@ elseif ((APPLE OR TARGET desktop-app::external_dispatch) AND NOT CRL_FORCE_QT)
+         target_link_libraries(lib_crl PUBLIC desktop-app::external_dispatch)
+     endif()
+     target_compile_definitions(lib_crl PUBLIC CRL_USE_DISPATCH)
+-    if (build_macstore OR TARGET desktop-app::external_dispatch)
++    if (build_macstore OR DESKTOP_APP_IOS OR TARGET desktop-app::external_dispatch)
+         target_compile_definitions(lib_crl PUBLIC CRL_FORCE_COMMON_QUEUE)
+     endif()
+ elseif (TARGET desktop-app::external_tmc AND NOT CRL_FORCE_QT)
+diff --git a/crl/ios/crl_time_ios.cpp b/crl/ios/crl_time_ios.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e35f34edc80652c648e15821a083c7a34661eb8f
+--- /dev/null
++++ b/crl/ios/crl_time_ios.cpp
+@@ -0,0 +1,46 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include <crl/crl_time.h>
++
++#ifdef CRL_USE_MAC_TIME
++
++#include <mach/mach_time.h>
++
++namespace crl::details {
++namespace {
++
++double Frequency/* = 0.*/;
++double ProfileFrequency/* = 0.*/;
++
++} // namespace
++
++void init() {
++	mach_timebase_info_data_t tb = { 0, 0 };
++	mach_timebase_info(&tb);
++	Frequency = (double(tb.numer) / tb.denom) / 1000000.;
++	ProfileFrequency = (double(tb.numer) / tb.denom) / 1000.;
++}
++
++inner_time_type current_value() {
++	return mach_absolute_time();
++}
++
++time convert(inner_time_type value) {
++	return time(value * Frequency);
++}
++
++inner_profile_type current_profile_value() {
++	return mach_absolute_time();
++}
++
++profile_time convert_profile(inner_profile_type value) {
++	return profile_time(value * ProfileFrequency);
++}
++
++} // namespace crl::details
++
++#endif // CRL_USE_MAC_TIME

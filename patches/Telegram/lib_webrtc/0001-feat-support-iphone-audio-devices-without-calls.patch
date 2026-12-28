@@ -1,0 +1,319 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 08:35:09 +0300
+Subject: [PATCH] feat: support iphone audio devices without calls
+
+---
+ CMakeLists.txt                                |  17 ++-
+ .../platform/ios/webrtc_environment_ios.cpp   |  57 +++++++++
+ webrtc/platform/ios/webrtc_environment_ios.h  |  31 +++++
+ webrtc/platform/ios/webrtc_no_calls_ios.cpp   | 120 ++++++++++++++++++
+ webrtc/webrtc_environment.cpp                 |  10 +-
+ 5 files changed, 232 insertions(+), 3 deletions(-)
+ create mode 100644 webrtc/platform/ios/webrtc_environment_ios.cpp
+ create mode 100644 webrtc/platform/ios/webrtc_environment_ios.h
+ create mode 100644 webrtc/platform/ios/webrtc_no_calls_ios.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1c1426b045cdc223a318d53196704ab9a2b9a79d..29acc762175e844129db8240bf780c84cd30daaf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -36,6 +36,9 @@ PRIVATE
+     webrtc/details/webrtc_openal_adm.cpp
+     webrtc/details/webrtc_openal_adm.h
+ 
++    webrtc/platform/ios/webrtc_environment_ios.cpp
++    webrtc/platform/ios/webrtc_environment_ios.h
++    webrtc/platform/ios/webrtc_no_calls_ios.cpp
+     webrtc/platform/linux/webrtc_environment_linux.cpp
+     webrtc/platform/linux/webrtc_environment_linux.h
+     webrtc/platform/linux/webrtc_loopback_adm_linux.cpp
+@@ -59,7 +62,17 @@ PRIVATE
+     webrtc/webrtc_pch.h
+ )
+ 
+-if (WIN32)
++if (DESKTOP_APP_IOS)
++    remove_target_sources(lib_webrtc ${src_loc}
++        webrtc/webrtc_audio_input_tester.cpp
++        webrtc/webrtc_audio_output.cpp
++        webrtc/webrtc_create_adm.cpp
++        webrtc/webrtc_video_track.cpp
++        webrtc/details/webrtc_environment_openal.cpp
++        webrtc/details/webrtc_environment_video_capture.cpp
++        webrtc/details/webrtc_openal_adm.cpp
++    )
++elseif (WIN32)
+     target_compile_definitions(lib_webrtc
+     PRIVATE
+         WEBRTC_WIN
+@@ -91,7 +104,7 @@ PRIVATE
+     desktop-app::external_webrtc
+ )
+ 
+-if (APPLE)
++if (APPLE AND NOT DESKTOP_APP_IOS)
+     target_link_libraries(lib_webrtc
+     PRIVATE
+         "-weak_framework ScreenCaptureKit"
+diff --git a/webrtc/platform/ios/webrtc_environment_ios.cpp b/webrtc/platform/ios/webrtc_environment_ios.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e3d4cb09a0e5caaa1107cb9dbca2cedaba7ff9e
+--- /dev/null
++++ b/webrtc/platform/ios/webrtc_environment_ios.cpp
+@@ -0,0 +1,57 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "webrtc/platform/ios/webrtc_environment_ios.h"
++
++namespace Webrtc::Platform {
++
++QString EnvironmentIos::defaultId(DeviceType type) {
++	return DefaultId(type);
++}
++
++QString EnvironmentIos::DefaultId(DeviceType type) {
++	return (type == DeviceType::Camera) ? QString() : kDefaultDeviceId;
++}
++
++DeviceInfo EnvironmentIos::device(DeviceType type, const QString &id) {
++	if (type == DeviceType::Camera || id != kDefaultDeviceId) {
++		return {};
++	}
++	return { .id = id, .name = u"Default"_q, .type = type };
++}
++
++std::vector<DeviceInfo> EnvironmentIos::devices(DeviceType type) {
++	auto result = std::vector<DeviceInfo>();
++	if (auto info = device(type, DefaultId(type))) {
++		result.push_back(std::move(info));
++	}
++	return result;
++}
++
++bool EnvironmentIos::refreshFullListOnChange(DeviceType type) {
++	return false;
++}
++
++bool EnvironmentIos::desktopCaptureAllowed() const {
++	return false;
++}
++
++std::optional<QString> EnvironmentIos::uniqueDesktopCaptureSource() const {
++	return {};
++}
++
++void EnvironmentIos::defaultIdRequested(DeviceType type) {
++}
++
++void EnvironmentIos::devicesRequested(DeviceType type) {
++}
++
++std::unique_ptr<Environment> CreateEnvironment(
++		not_null<EnvironmentDelegate*> delegate) {
++	return std::make_unique<EnvironmentIos>();
++}
++
++} // namespace Webrtc::Platform
+diff --git a/webrtc/platform/ios/webrtc_environment_ios.h b/webrtc/platform/ios/webrtc_environment_ios.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6dcabcd916a7f12e2eac4fb51c98b940b5860658
+--- /dev/null
++++ b/webrtc/platform/ios/webrtc_environment_ios.h
+@@ -0,0 +1,31 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "webrtc/platform/webrtc_platform_environment.h"
++
++namespace Webrtc::Platform {
++
++class EnvironmentIos final : public Environment {
++public:
++	QString defaultId(DeviceType type) override;
++	DeviceInfo device(DeviceType type, const QString &id) override;
++
++	std::vector<DeviceInfo> devices(DeviceType type) override;
++	bool refreshFullListOnChange(DeviceType type) override;
++
++	bool desktopCaptureAllowed() const override;
++	std::optional<QString> uniqueDesktopCaptureSource() const override;
++
++	void defaultIdRequested(DeviceType type) override;
++	void devicesRequested(DeviceType type) override;
++
++	[[nodiscard]] static QString DefaultId(DeviceType type);
++
++};
++
++} // namespace Webrtc::Platform
+diff --git a/webrtc/platform/ios/webrtc_no_calls_ios.cpp b/webrtc/platform/ios/webrtc_no_calls_ios.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3f3715779568a9b6e64373e9f64c2ddf8c29112
+--- /dev/null
++++ b/webrtc/platform/ios/webrtc_no_calls_ios.cpp
+@@ -0,0 +1,120 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "webrtc/webrtc_audio_input_tester.h"
++#include "webrtc/webrtc_audio_output.h"
++#include "webrtc/webrtc_create_adm.h"
++#include "webrtc/webrtc_video_track.h"
++
++namespace webrtc {
++
++class VideoFrame {
++};
++
++template <typename VideoFrameT>
++class VideoSinkInterface {
++public:
++	virtual ~VideoSinkInterface() = default;
++
++};
++
++} // namespace webrtc
++
++namespace Webrtc {
++
++class AudioInputTester::Impl {
++};
++
++AudioInputTester::AudioInputTester(rpl::producer<DeviceResolvedId> deviceId) {
++}
++
++AudioInputTester::~AudioInputTester() = default;
++
++float AudioInputTester::getAndResetLevel() {
++	return 0.f;
++}
++
++class AudioOutput::Impl {
++};
++
++AudioOutput::AudioOutput(
++	rpl::producer<DeviceResolvedId> deviceId,
++	Pull pull) {
++}
++
++AudioOutput::~AudioOutput() = default;
++
++auto AudioDeviceModuleCreator(
++	Fn<void(Fn<void(DeviceResolvedId)>)> saveSetDeviceIdCallback)
++-> std::function<AudioDeviceModulePtr(webrtc::TaskQueueFactory*)> {
++	return {};
++}
++
++auto LoopbackAudioDeviceModuleCreator()
++-> std::function<AudioDeviceModulePtr(webrtc::TaskQueueFactory*)> {
++	return {};
++}
++
++bool LoopbackAudioCaptureSupported() {
++	return false;
++}
++
++class VideoTrack::Sink final : public SinkInterface {
++};
++
++VideoTrack::VideoTrack(VideoState state, bool requireARGB32)
++: _sink(std::make_shared<Sink>())
++, _state(state) {
++}
++
++VideoTrack::~VideoTrack() = default;
++
++void VideoTrack::markFrameShown() {
++}
++
++QImage VideoTrack::frame(const FrameRequest &request) {
++	return {};
++}
++
++FrameWithInfo VideoTrack::frameWithInfo(bool requireARGB32) const {
++	return {};
++}
++
++QSize VideoTrack::frameSize() const {
++	return {};
++}
++
++rpl::producer<> VideoTrack::renderNextFrame() const {
++	return _state.changes() | rpl::to_empty;
++}
++
++std::shared_ptr<SinkInterface> VideoTrack::sink() {
++	return _sink;
++}
++
++VideoState VideoTrack::state() const {
++	return _state.current();
++}
++
++rpl::producer<VideoState> VideoTrack::stateValue() const {
++	return _state.value();
++}
++
++rpl::producer<VideoState> VideoTrack::stateChanges() const {
++	return _state.changes();
++}
++
++void VideoTrack::setState(VideoState state) {
++	_state = state;
++}
++
++void PushFrame(
++	const std::shared_ptr<SinkInterface> &sink,
++	not_null<const AVFrame*> frame,
++	int rotation) {
++}
++
++} // namespace Webrtc
+diff --git a/webrtc/webrtc_environment.cpp b/webrtc/webrtc_environment.cpp
+index c77130ebd888f80d49a9193dfe2f9603b2f5716b..1af034c710fa4b4bdbd087b71252d636d078151e 100644
+--- a/webrtc/webrtc_environment.cpp
++++ b/webrtc/webrtc_environment.cpp
+@@ -13,7 +13,9 @@
+ 
+ #ifdef WEBRTC_MAC
+ #include "webrtc/platform/mac/webrtc_environment_mac.h"
+-#endif // WEBRTC_MAC
++#elif defined Q_OS_IOS // WEBRTC_MAC
++#include "webrtc/platform/ios/webrtc_environment_ios.h"
++#endif // WEBRTC_MAC || Q_OS_IOS
+ 
+ #include <crl/crl_async.h>
+ 
+@@ -187,6 +189,11 @@ void Environment::refreshRecordAvailability() {
+ 	const auto weak = base::make_weak(strong);
+ 	crl::async([weak] {
+ 		const auto type = DeviceType::Capture;
++#ifdef Q_OS_IOS
++		const auto audio = Platform::EnvironmentIos::DefaultId(type);
++		const auto vtype = DeviceType::Camera;
++		const auto video = Platform::EnvironmentIos::DefaultId(vtype);
++#else // Q_OS_IOS
+ 		const auto audio = details::EnvironmentOpenAL::DefaultId(type);
+ #ifdef WEBRTC_MAC
+ 		const auto vtype = DeviceType::Camera;
+@@ -194,6 +201,7 @@ void Environment::refreshRecordAvailability() {
+ #else // WEBRTC_MAC
+ 		const auto video = details::EnvironmentVideoCapture::DefaultId();
+ #endif // WEBRTC_MAC
++#endif // Q_OS_IOS
+ 		const auto availability = audio.isEmpty()
+ 			? RecordAvailability::None
+ 			: video.isEmpty()

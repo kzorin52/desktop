@@ -1,0 +1,463 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 08:35:08 +0300
+Subject: [PATCH] feat: build for iphone
+
+---
+ external/ffmpeg/CMakeLists.txt              | 21 ++++++
+ external/iconv/CMakeLists.txt               |  2 +
+ external/kcoreaddons/CMakeLists.txt         | 15 +++-
+ external/kcoreaddons/headers/ios/ksandbox.h | 23 +++++++
+ external/openal/CMakeLists.txt              |  8 +++
+ external/qt/CMakeLists.txt                  | 22 ++++++
+ external/qt/package.cmake                   |  5 ++
+ external/rnnoise/CMakeLists.txt             |  6 +-
+ external/webrtc/CMakeLists.txt              |  4 +-
+ nice_target_sources.cmake                   | 15 +++-
+ options.cmake                               |  2 +
+ options_ios.cmake                           | 76 +++++++++++++++++++++
+ validate_special_target.cmake               | 25 ++++++-
+ variables.cmake                             |  8 +++
+ 14 files changed, 225 insertions(+), 7 deletions(-)
+ create mode 100644 external/kcoreaddons/headers/ios/ksandbox.h
+ create mode 100644 options_ios.cmake
+
+diff --git a/external/ffmpeg/CMakeLists.txt b/external/ffmpeg/CMakeLists.txt
+index 58bbe2e7287d9a722aa8919985df9d66bb716a54..d2d19d9d127f6884d5b82ab749bb7ebd661dce30 100644
+--- a/external/ffmpeg/CMakeLists.txt
++++ b/external/ffmpeg/CMakeLists.txt
+@@ -21,6 +21,27 @@ if (DESKTOP_APP_USE_PACKAGED OR LINUX)
+     return()
+ endif()
+ 
++if (DESKTOP_APP_IOS)
++    target_include_directories(external_ffmpeg SYSTEM
++    INTERFACE
++        ${libs_loc}/local/include
++    )
++    target_link_libraries(external_ffmpeg
++    INTERFACE
++        ${libs_loc}/local/lib/libavfilter.a
++        ${libs_loc}/local/lib/libavformat.a
++        ${libs_loc}/local/lib/libavcodec.a
++        ${libs_loc}/local/lib/libswresample.a
++        ${libs_loc}/local/lib/libswscale.a
++        ${libs_loc}/local/lib/libavutil.a
++        ${libs_loc}/local/lib/libdav1d.a
++        desktop-app::external_openh264
++        desktop-app::external_opus
++        desktop-app::external_vpx
++    )
++    return()
++endif()
++
+ set(ffmpeg_lib_loc ${libs_loc}/ffmpeg)
+ if (WIN32)
+     set(ffmpeg_lib_prefix "")
+diff --git a/external/iconv/CMakeLists.txt b/external/iconv/CMakeLists.txt
+index 94434bf86239bc4f3495a31e1f4962d59d4abdef..9639086cc9cefd5ca37b73e4841b2363c262a112 100644
+--- a/external/iconv/CMakeLists.txt
++++ b/external/iconv/CMakeLists.txt
+@@ -10,6 +10,8 @@ add_library(desktop-app::external_iconv ALIAS external_iconv)
+ if (APPLE AND DESKTOP_APP_USE_PACKAGED)
+     find_package(Iconv REQUIRED)
+     target_link_libraries(external_iconv INTERFACE Iconv::Iconv)
++elseif (DESKTOP_APP_IOS)
++    target_link_libraries(external_iconv INTERFACE iconv)
+ elseif (APPLE)
+     target_link_libraries(external_iconv
+     INTERFACE
+diff --git a/external/kcoreaddons/CMakeLists.txt b/external/kcoreaddons/CMakeLists.txt
+index ca50ae2269ce342ed61897ce63de51386cd0edd8..f22ae1bc97aca5f07935b8d81fcf8d799468dbf2 100644
+--- a/external/kcoreaddons/CMakeLists.txt
++++ b/external/kcoreaddons/CMakeLists.txt
+@@ -20,6 +20,10 @@ init_target(external_kcoreaddons_bundled "(external)")
+ 
+ set(kcoreaddons_loc ${third_party_loc}/kcoreaddons)
+ set(kcoreaddons_src ${kcoreaddons_loc}/src/lib)
++set(kcoreaddons_util ${kcoreaddons_src}/util)
++if (DESKTOP_APP_IOS)
++    set(kcoreaddons_util ${CMAKE_CURRENT_SOURCE_DIR}/headers/ios)
++endif()
+ 
+ nice_target_sources(external_kcoreaddons_bundled ${kcoreaddons_src}
+ PRIVATE
+@@ -46,6 +50,13 @@ if (NOT LINUX)
+     )
+ endif()
+ 
++if (DESKTOP_APP_IOS)
++    remove_target_sources(external_kcoreaddons_bundled ${kcoreaddons_src}
++        util/ksandbox.cpp
++        util/ksandbox.h
++    )
++endif()
++
+ if (LINUX AND TARGET Qt::DBus)
+     set_source_files_properties(${kcoreaddons_src}/io/org.freedesktop.portal.FileTransfer.xml PROPERTIES INCLUDE ${kcoreaddons_src}/io/dbustypes_p.h)
+     qt_add_dbus_interface(_dbus_SRCS ${kcoreaddons_src}/io/org.freedesktop.portal.FileTransfer.xml org.freedesktop.portal.FileTransfer)
+@@ -71,7 +82,7 @@ PRIVATE
+ target_include_directories(external_kcoreaddons_bundled
+ PRIVATE
+     ${kcoreaddons_src}/io
+-    ${kcoreaddons_src}/util
++    ${kcoreaddons_util}
+     ${CMAKE_CURRENT_SOURCE_DIR}/headers/public
+     ${CMAKE_CURRENT_SOURCE_DIR}/headers/private
+     ${CMAKE_CURRENT_BINARY_DIR}
+@@ -80,7 +91,7 @@ PRIVATE
+ target_include_directories(external_kcoreaddons_bundled SYSTEM
+ INTERFACE
+     ${kcoreaddons_src}/io
+-    ${kcoreaddons_src}/util
++    ${kcoreaddons_util}
+     ${CMAKE_CURRENT_SOURCE_DIR}/headers/public
+ )
+ 
+diff --git a/external/kcoreaddons/headers/ios/ksandbox.h b/external/kcoreaddons/headers/ios/ksandbox.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..52cb74473d6a43f65728784de1b5683acf6bdedd
+--- /dev/null
++++ b/external/kcoreaddons/headers/ios/ksandbox.h
+@@ -0,0 +1,23 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++namespace KSandbox {
++
++[[nodiscard]] constexpr bool isInside() {
++	return false;
++}
++
++[[nodiscard]] constexpr bool isFlatpak() {
++	return false;
++}
++
++[[nodiscard]] constexpr bool isSnap() {
++	return false;
++}
++
++} // namespace KSandbox
+diff --git a/external/openal/CMakeLists.txt b/external/openal/CMakeLists.txt
+index a054a586fc103bebbc8c72e5d38193791b57e3e6..f77f1d3b89dec2811e419840d895fb7fd727df6c 100644
+--- a/external/openal/CMakeLists.txt
++++ b/external/openal/CMakeLists.txt
+@@ -31,6 +31,14 @@ elseif (APPLE)
+     INTERFACE
+         ${libs_loc}/local/lib/libopenal.a
+     )
++    if (DESKTOP_APP_IOS)
++        target_link_frameworks(external_openal
++        INTERFACE
++            AudioToolbox
++            CoreAudio
++            CoreFoundation
++        )
++    endif()
+ endif()
+ 
+ target_compile_definitions(external_openal
+diff --git a/external/qt/CMakeLists.txt b/external/qt/CMakeLists.txt
+index b0a2beb3a0376d98e7977a50cc1f07df218c3ab1..2ee5c53cec970c70ac1c9ef8f5a71b0135343097 100644
+--- a/external/qt/CMakeLists.txt
++++ b/external/qt/CMakeLists.txt
+@@ -155,6 +155,28 @@ if (WIN32)
+     foreach (lib ${qt_libs})
+         list(APPEND qt_libs_list "${qt_loc}/${lib}${qt_lib_suffix}")
+     endforeach()
++elseif (DESKTOP_APP_IOS)
++    target_include_directories(external_qt SYSTEM
++    INTERFACE
++        ${qt_loc}/mkspecs/macx-ios-clang
++    )
++    target_link_options(external_qt INTERFACE -Wl,-e,_qt_main_wrapper)
++    set(qt_libs
++        ${common_qt_libs}
++        lib/${qt_lib_prefix}Qt${QT_VERSION_MAJOR}BundledFreetype
++        lib/${qt_lib_prefix}Qt${QT_VERSION_MAJOR}EntryPoint
++        plugins/platforms/${qt_lib_prefix}qios
++        plugins/tls/${qt_lib_prefix}qsecuretransportbackend
++        plugins/networkinformation/${qt_lib_prefix}qapplenetworkinformation
++    )
++    list(APPEND qt_libs_list
++        $<TARGET_OBJECTS:Qt${QT_VERSION_MAJOR}::QIOSIntegrationPlugin_init>
++        $<TARGET_OBJECTS:Qt${QT_VERSION_MAJOR}::QSecureTransportBackendPlugin_init>
++        $<TARGET_OBJECTS:Qt${QT_VERSION_MAJOR}::QAppleNetworkInformationPlugin_init>
++    )
++    foreach (lib ${qt_libs})
++        list(APPEND qt_libs_list "${qt_loc}/${lib}${qt_lib_suffix}")
++    endforeach()
+ elseif (APPLE)
+     target_include_directories(external_qt SYSTEM
+     INTERFACE
+diff --git a/external/qt/package.cmake b/external/qt/package.cmake
+index a951cb759f661e2a7da5aab563abac5f041179dd..dd0b178d52c30ad591f9f264e21bb88bf09b61f3 100644
+--- a/external/qt/package.cmake
++++ b/external/qt/package.cmake
+@@ -44,6 +44,11 @@ if (NOT DESKTOP_APP_USE_PACKAGED)
+         set(LCMS2_LIBRARIES ${libs_loc}/liblcms2/out/Release/src/liblcms2.a)
+     elseif (APPLE)
+         set(qt_loc ${libs_loc}/local/Qt-${qt_requested})
++        if (DESKTOP_APP_IOS)
++            get_filename_component(ios_qt_host ${libs_loc}/../host/local/Qt-${qt_requested} REALPATH)
++            set(QT_HOST_PATH ${ios_qt_host} CACHE PATH "Qt built for this machine.")
++            list(APPEND CMAKE_FIND_ROOT_PATH ${qt_loc} ${libs_loc}/local)
++        endif()
+     else()
+         set(qt_loc /usr/local)
+     endif()
+diff --git a/external/rnnoise/CMakeLists.txt b/external/rnnoise/CMakeLists.txt
+index a201e92a7b55f5d304f54c01227f73b968e47026..7fb4218a22b7f102f5c555842b90dc012d9f6070 100644
+--- a/external/rnnoise/CMakeLists.txt
++++ b/external/rnnoise/CMakeLists.txt
+@@ -35,8 +35,12 @@ elseif (APPLE)
+     )
+     set_target_properties(external_rnnoise PROPERTIES
+         IMPORTED_LOCATION "${rnnoise_lib_loc}/Release/librnnoise.a"
+-        IMPORTED_LOCATION_DEBUG "${rnnoise_lib_loc}/Debug/librnnoise.a"
+     )
++    if (NOT DESKTOP_APP_IOS)
++        set_target_properties(external_rnnoise PROPERTIES
++            IMPORTED_LOCATION_DEBUG "${rnnoise_lib_loc}/Debug/librnnoise.a"
++        )
++    endif()
+ else()
+     find_library(DESKTOP_APP_RNNOISE_LIBRARIES librnnoise.a REQUIRED)
+     set_target_properties(external_rnnoise PROPERTIES
+diff --git a/external/webrtc/CMakeLists.txt b/external/webrtc/CMakeLists.txt
+index e764fab525fa0bcedd32778e8c9070abfe8c21e5..7278ef7cf824df770d8d698f3fc40e9f0785d112 100644
+--- a/external/webrtc/CMakeLists.txt
++++ b/external/webrtc/CMakeLists.txt
+@@ -7,7 +7,9 @@
+ add_library(external_webrtc INTERFACE IMPORTED GLOBAL)
+ add_library(desktop-app::external_webrtc ALIAS external_webrtc)
+ 
+-if (DESKTOP_APP_USE_PACKAGED OR LINUX)
++if (DESKTOP_APP_IOS)
++    return()
++elseif (DESKTOP_APP_USE_PACKAGED OR LINUX)
+     find_package(tg_owt REQUIRED)
+     target_link_libraries(external_webrtc INTERFACE tg_owt::tg_owt)
+     return()
+diff --git a/nice_target_sources.cmake b/nice_target_sources.cmake
+index 70e315eb4c51beae91242c18d3ab8025347d9dce..db399534c77b6a4916b8dfec32f7039de1dc0867 100644
+--- a/nice_target_sources.cmake
++++ b/nice_target_sources.cmake
+@@ -12,6 +12,7 @@ function(nice_target_sources target_name src_loc)
+     set(not_win_sources "")
+     set(not_mac_sources "")
+     set(not_linux_sources "")
++    set(not_ios_sources "")
+     foreach (entry ${ARGN})
+         if (${entry} STREQUAL "PRIVATE" OR ${entry} STREQUAL "PUBLIC" OR ${entry} STREQUAL "INTERFACE")
+             set(writing_now ${entry})
+@@ -20,12 +21,19 @@ function(nice_target_sources target_name src_loc)
+             if (${entry} MATCHES "(^|/)win/" OR ${entry} MATCHES "(^|/)winrc/" OR ${entry} MATCHES "(^|/)windows/" OR ${entry} MATCHES "[_\\/]win\\.")
+                 list(APPEND not_mac_sources ${full_name})
+                 list(APPEND not_linux_sources ${full_name})
++                list(APPEND not_ios_sources ${full_name})
+             elseif (${entry} MATCHES "(^|/)mac/" OR ${entry} MATCHES "(^|/)darwin/" OR ${entry} MATCHES "(^|/)osx/" OR ${entry} MATCHES "[_\\/]mac\\." OR ${entry} MATCHES "[_\\/]darwin\\." OR ${entry} MATCHES "[_\\/]osx\\.")
+                 list(APPEND not_win_sources ${full_name})
+                 list(APPEND not_linux_sources ${full_name})
++                list(APPEND not_ios_sources ${full_name})
+             elseif (${entry} MATCHES "(^|/)linux/" OR ${entry} MATCHES "[_\\/]linux\\.")
+                 list(APPEND not_win_sources ${full_name})
+                 list(APPEND not_mac_sources ${full_name})
++                list(APPEND not_ios_sources ${full_name})
++            elseif (${entry} MATCHES "(^|/)ios/" OR ${entry} MATCHES "[_\\/]ios\\.")
++                list(APPEND not_win_sources ${full_name})
++                list(APPEND not_mac_sources ${full_name})
++                list(APPEND not_linux_sources ${full_name})
+             elseif (${entry} MATCHES "(^|/)posix/" OR ${entry} MATCHES "[_\\/]posix\\.")
+                 list(APPEND not_win_sources ${full_name})
+             endif()
+@@ -58,6 +66,9 @@ function(nice_target_sources target_name src_loc)
+     if (WIN32)
+         set_source_files_properties(${not_win_sources} PROPERTIES HEADER_FILE_ONLY TRUE)
+         set_source_files_properties(${not_win_sources} PROPERTIES SKIP_AUTOGEN TRUE)
++    elseif (DESKTOP_APP_IOS)
++        set_source_files_properties(${not_ios_sources} PROPERTIES HEADER_FILE_ONLY TRUE)
++        set_source_files_properties(${not_ios_sources} PROPERTIES SKIP_AUTOGEN TRUE)
+     elseif (APPLE)
+         set_source_files_properties(${not_mac_sources} PROPERTIES HEADER_FILE_ONLY TRUE)
+         set_source_files_properties(${not_mac_sources} PROPERTIES SKIP_AUTOGEN TRUE)
+@@ -90,7 +101,9 @@ function(nice_platform_name_matches out_var name)
+         if ("${_nice_token}" STREQUAL "")
+         elseif ("${_nice_token}" IN_LIST _nice_win_tokens AND NOT WIN32)
+             set(_nice_result FALSE)
+-        elseif ("${_nice_token}" IN_LIST _nice_mac_tokens AND NOT APPLE)
++        elseif ("${_nice_token}" IN_LIST _nice_mac_tokens AND (NOT APPLE OR DESKTOP_APP_IOS))
++            set(_nice_result FALSE)
++        elseif ("${_nice_token}" STREQUAL "ios" AND NOT DESKTOP_APP_IOS)
+             set(_nice_result FALSE)
+         elseif ("${_nice_token}" STREQUAL "linux" AND NOT LINUX)
+             set(_nice_result FALSE)
+diff --git a/options.cmake b/options.cmake
+index c73a12aab8f4207cc8abf0c60110eb2974f60b5e..cf18825ca7a2d58cb955345032e69872877adfde 100644
+--- a/options.cmake
++++ b/options.cmake
+@@ -24,6 +24,8 @@ endif()
+ 
+ if (WIN32)
+     include(cmake/options_win.cmake)
++elseif (DESKTOP_APP_IOS)
++    include(cmake/options_ios.cmake)
+ elseif (APPLE)
+     include(cmake/options_mac.cmake)
+ elseif (LINUX)
+diff --git a/options_ios.cmake b/options_ios.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..612967cb185eec2406cd3d44e40bbdf8bcf2bb53
+--- /dev/null
++++ b/options_ios.cmake
+@@ -0,0 +1,76 @@
++# This file is part of Desktop App Toolkit,
++# a set of libraries for developing nice desktop applications.
++#
++# For license and copyright information please follow this link:
++# https://github.com/desktop-app/legal/blob/master/LEGAL
++
++target_include_directories(common_options SYSTEM
++INTERFACE
++    ${libs_loc}/local/include
++)
++
++target_compile_options(common_options
++INTERFACE
++    -pipe
++    -Wall
++    -Wextra
++    -fPIE
++    $<$<COMPILE_LANGUAGE:OBJC,OBJCXX>:-fobjc-weak>
++    "$<$<COMPILE_LANGUAGE:CXX,OBJCXX>:SHELL:-Xclang -fno-pch-timestamp>"
++    -fvisibility-inlines-hidden
++    -fvisibility=hidden
++    -Wno-unused-variable
++    -Wno-unused-parameter
++    -Wno-unused-function
++    -Wno-deprecated-this-capture
++    -Wno-switch
++    -Wno-missing-field-initializers
++    -Wno-sign-compare
++    -Wno-shorten-64-to-32
++)
++
++target_link_frameworks(common_options
++INTERFACE
++    UIKit
++    Foundation
++    CoreFoundation
++    CFNetwork
++    CoreGraphics
++    CoreImage
++    CoreText
++    CoreMedia
++    CoreVideo
++    CoreAudio
++    CoreHaptics
++    CoreLocation
++    AudioToolbox
++    VideoToolbox
++    AVFoundation
++    AVFAudio
++    AVKit
++    MediaPlayer
++    QuartzCore
++    Metal
++    IOSurface
++    IOKit
++    OpenGLES
++    ImageIO
++    Security
++    SystemConfiguration
++    GSS
++    Network
++    UniformTypeIdentifiers
++    Photos
++    PhotosUI
++    LocalAuthentication
++    NaturalLanguage
++    QuickLook
++    SafariServices
++    UserNotifications
++    Vision
++)
++
++target_link_libraries(common_options
++INTERFACE
++    resolv
++)
+diff --git a/validate_special_target.cmake b/validate_special_target.cmake
+index a63c2d628d321fd72a814cd7c02e2d9f04f7d126..81843c48dffce1ffc7d76b56ec65f4eaa9aa95ba 100644
+--- a/validate_special_target.cmake
++++ b/validate_special_target.cmake
+@@ -8,7 +8,22 @@ include(CMakeDependentOption)
+ 
+ set(DESKTOP_APP_SPECIAL_TARGET "" CACHE STRING "Use special platform target, like 'macstore' for Mac App Store.")
+ 
+-get_filename_component(libs_loc "../Libraries" REALPATH)
++set(DESKTOP_APP_IOS OFF)
++if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
++    set(DESKTOP_APP_IOS ON)
++endif()
++
++if (DESKTOP_APP_IOS)
++    if (CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
++        set(ios_sdk iphonesimulator)
++    else()
++        set(ios_sdk iphoneos)
++    endif()
++    set(DESKTOP_APP_IOS_LIBS "$ENV{HOME}/tele-ios/libs/${ios_sdk}" CACHE PATH "Folder with the libraries built for the target iOS SDK.")
++    get_filename_component(libs_loc "${DESKTOP_APP_IOS_LIBS}" REALPATH)
++else()
++    get_filename_component(libs_loc "../Libraries" REALPATH)
++endif()
+ set(libs_loc_exists 0)
+ if (EXISTS ${libs_loc})
+     set(libs_loc_exists 1)
+@@ -21,7 +36,13 @@ function(report_bad_special_target)
+     endif()
+ endfunction()
+ 
+-if (APPLE AND NOT DESKTOP_APP_USE_PACKAGED)
++if (DESKTOP_APP_IOS)
++    if (DESKTOP_APP_USE_PACKAGED)
++        message(FATAL_ERROR "No iOS libraries in '${DESKTOP_APP_IOS_LIBS}', set DESKTOP_APP_IOS_LIBS.")
++    endif()
++    set(CMAKE_OSX_DEPLOYMENT_TARGET 18.0 CACHE STRING "Minimum iOS deployment version")
++    set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "Target iOS architectures")
++elseif (APPLE AND NOT DESKTOP_APP_USE_PACKAGED)
+     set(macos_deployment_target 10.13)
+     if (NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+         set(macos_sdk macosx)
+diff --git a/variables.cmake b/variables.cmake
+index 6d11ba5bafaefdbaba9a326003b71ae2817cf313..40eefab5db943b33ca2145ee9aedb0999a3545a8 100644
+--- a/variables.cmake
++++ b/variables.cmake
+@@ -50,6 +50,12 @@ else()
+     set(DESKTOP_APP_MAC_ARCH)
+ endif()
+ 
++if (DESKTOP_APP_IOS)
++    set(DESKTOP_APP_DISABLE_AUTOUPDATE ON)
++    set(DESKTOP_APP_DISABLE_CRASH_REPORTS ON)
++    set(DESKTOP_APP_DISABLE_SWIFT6 ON CACHE BOOL "Disable local on-device translation (build without Swift 6 on macOS).")
++endif()
++
+ set(add_hunspell_library 0)
+ if (WIN32 OR LINUX OR DESKTOP_APP_USE_HUNSPELL_ONLY)
+     set(add_hunspell_library 1)
+@@ -100,6 +106,8 @@ endif()
+ #elseif (build_win64)
+ if (build_win64)
+     get_filename_component(libs_loc "../Libraries/win64" REALPATH)
++elseif (DESKTOP_APP_IOS)
++    get_filename_component(libs_loc "${DESKTOP_APP_IOS_LIBS}" REALPATH)
+ else()
+     get_filename_component(libs_loc "../Libraries" REALPATH)
+ endif()
