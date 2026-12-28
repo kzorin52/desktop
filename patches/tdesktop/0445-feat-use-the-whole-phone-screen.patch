@@ -1,0 +1,1054 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 09:06:22 +0300
+Subject: [PATCH] feat: use the whole phone screen
+
+---
+ .../SourceFiles/dialogs/dialogs_widget.cpp    |  11 +-
+ .../SourceFiles/info/info_content_widget.cpp  |  13 +-
+ .../SourceFiles/info/info_wrap_widget.cpp     |   8 +-
+ .../info/profile/info_profile_top_bar.cpp     |  39 ++
+ .../info/profile/info_profile_top_bar.h       |   4 +
+ Telegram/SourceFiles/intro/intro_widget.cpp   |  13 +-
+ Telegram/SourceFiles/mainwidget.cpp           |  16 +-
+ Telegram/SourceFiles/mainwindow.cpp           |   9 +-
+ .../platform/ios/main_window_ios.h            |   2 +
+ .../platform/ios/main_window_ios.mm           |  13 +-
+ .../SourceFiles/tele/mobile/mobile_window.cpp | 410 +++++++++++++-----
+ .../SourceFiles/tele/mobile/mobile_window.h   |  15 +
+ .../SourceFiles/window/section_widget.cpp     |  23 +-
+ .../SourceFiles/window/window_main_menu.cpp   |  11 +-
+ 14 files changed, 463 insertions(+), 124 deletions(-)
+
+diff --git a/Telegram/SourceFiles/dialogs/dialogs_widget.cpp b/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
+index b21a1f723570cbf17a4fa714449274fcfe42d66a..4a000532ebae6f3087225a42e9dfd47379f0edff 100644
+--- a/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
++++ b/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
+@@ -92,6 +92,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "ui/painter.h"
+ #include "ui/rect.h"
+ #include "ui/screen_reader_mode.h"
++#include "ui/ui_phone_mode.h"
+ #include "ui/ui_utility.h"
+ #include "window/window_columns.h"
+ #include "window/window_connecting_widget.h"
+@@ -1615,7 +1616,7 @@ void Widget::updateScrollUpPosition() {
+ 		_scrollToTopShown.value(_scrollToTopIsShown ? 1. : 0.));
+ 	_scrollToTop->moveToRight(
+ 		st::historyToDownPosition.x(),
+-		_scroll->height() - top);
++		_scroll->height() - Ui::PhoneEdgeOverlap(_scroll) - top);
+ 	const auto shouldBeHidden
+ 		= !_scrollToTopIsShown && !_scrollToTopShown.animating();
+ 	if (shouldBeHidden != _scrollToTop->isHidden()) {
+@@ -4977,6 +4978,9 @@ void Widget::updateControlsGeometry() {
+ 	auto bottomSkip = 0;
+ 	const auto putBottomButton = [&](auto &button) {
+ 		if (button && !button->isHidden()) {
++			if (!bottomSkip) {
++				bottomSkip = Ui::PhoneBarSkip();
++			}
+ 			const auto buttonHeight = button->height();
+ 			bottomSkip += buttonHeight;
+ 			button->setGeometry(
+@@ -4992,10 +4996,11 @@ void Widget::updateControlsGeometry() {
+ 	auto regexBottom = Tele::DialogsRegexBottom(this);
+ 	putBottomButton(regexBottom);
+ 	if (_connecting) {
+-		_connecting->setBottomSkip(bottomSkip);
++		_connecting->setBottomSkip(std::max(bottomSkip, Ui::PhoneEdge()));
+ 	}
+ 	if (_layout != Layout::Child) {
+-		controller()->setConnectingBottomSkip(bottomSkip);
++		controller()->setConnectingBottomSkip(
++			std::max(bottomSkip, Ui::PhoneEdge()));
+ 	}
+ 
+ 	const auto wasScrollTop = _scroll->scrollTop();
+diff --git a/Telegram/SourceFiles/info/info_content_widget.cpp b/Telegram/SourceFiles/info/info_content_widget.cpp
+index d4bea62feb1f06580f8d316c6c1e6d5cc9d3beb2..2215fe60b7e591837cb70ccd7323f4ef72cabb10 100644
+--- a/Telegram/SourceFiles/info/info_content_widget.cpp
++++ b/Telegram/SourceFiles/info/info_content_widget.cpp
+@@ -32,6 +32,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "ui/widgets/scroll_area.h"
+ #include "ui/wrap/padding_wrap.h"
+ #include "ui/search_field_controller.h"
++#include "ui/ui_phone_mode.h"
+ #include "ui/ui_utility.h"
+ #include "window/window_peer_menu.h"
+ #include "window/window_session_controller.h"
+@@ -213,15 +214,21 @@ Ui::RpWidget *ContentWidget::doSetInnerWidget(
+ 		_scroll->heightValue(),
+ 		_innerWrap->entity()->heightValue(),
+ 		_controller->wrapValue(),
+-		_innerTopReserve.value()
++		_innerTopReserve.value(),
++		_scrollBottomSkip.value(),
++		Ui::PhoneEdgeValue()
+ 	) | rpl::on_next([=](
+ 			int scrollHeight,
+ 			int innerHeight,
+ 			Wrap wrap,
+-			int reserve) {
++			int reserve,
++			int bottomSkip,
++			int edge) {
+ 		const auto added = (wrap == Wrap::Layer)
+ 			? 0
+-			: std::max(scrollHeight - innerHeight - reserve, 0);
++			: std::max(
++				scrollHeight - innerHeight - reserve,
++				bottomSkip ? 0 : edge);
+ 		if (_addedHeight != added) {
+ 			_addedHeight = added;
+ 			updateInnerPadding();
+diff --git a/Telegram/SourceFiles/info/info_wrap_widget.cpp b/Telegram/SourceFiles/info/info_wrap_widget.cpp
+index 2f9380a0f09ba1376e8493188d8169bad053ac8a..2476433f69a6ce3b496edc6922b692b919b61b4b 100644
+--- a/Telegram/SourceFiles/info/info_wrap_widget.cpp
++++ b/Telegram/SourceFiles/info/info_wrap_widget.cpp
+@@ -45,6 +45,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "ui/widgets/discrete_sliders.h"
+ #include "ui/widgets/popup_menu.h"
+ #include "ui/wrap/fade_wrap.h"
++#include "ui/ui_phone_mode.h"
+ #include "ui/ui_utility.h"
+ #include "window/window_session_controller.h"
+ #include "window/window_slide_animation.h"
+@@ -1038,7 +1039,12 @@ rpl::producer<int> WrapWidget::desiredHeightValue() const {
+ 
+ QRect WrapWidget::contentGeometry() const {
+ 	const auto top = _topBar ? _topBar->height() : 0;
+-	return rect().marginsRemoved({ 0, std::min(top, height()), 0, 0});
++	const auto bottom = (_content
++		&& _content->scrollBottomSkip()
++		&& wrap() != Wrap::Layer)
++		? Ui::PhoneBarSkip()
++		: 0;
++	return rect().marginsRemoved({ 0, std::min(top, height()), 0, bottom });
+ }
+ 
+ bool WrapWidget::returnToFirstStackFrame(
+diff --git a/Telegram/SourceFiles/info/profile/info_profile_top_bar.cpp b/Telegram/SourceFiles/info/profile/info_profile_top_bar.cpp
+index 004c8ac9155bf96b1ae24ac54b71c07778b9c084..aac1a6c971c9caf76e922e6ee055519f529fc36f 100644
+--- a/Telegram/SourceFiles/info/profile/info_profile_top_bar.cpp
++++ b/Telegram/SourceFiles/info/profile/info_profile_top_bar.cpp
+@@ -109,6 +109,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "window/themes/window_theme.h"
+ #include "window/window_peer_menu.h"
+ #include "window/window_session_controller.h"
++#include "tele/mobile/mobile_window.h"
+ #include "tele/tele_birthdays.h"
+ #include "tele/tele_calls.h"
+ #include "tele/tele_lowercase.h"
+@@ -494,6 +495,11 @@ TopBar::TopBar(
+ }())
+ , _backToggles(std::move(descriptor.backToggles)) {
+ 	setObjectName(u"profileTopBar"_q);
++	Tele::Mobile::RegisterCover(this, [=](QPainter &p, QRect band) {
++		paintAbove(p, band);
++	}, [=] {
++		return colorAbove();
++	});
+ 	_peer->updateFull();
+ 	_communityEffect = (_source == Source::Community);
+ 	if (const auto broadcast = _peer->monoforumBroadcast()) {
+@@ -3009,7 +3015,36 @@ void TopBar::applyTabSwapProgress(float64 progress) {
+ 	update();
+ }
+ 
++int TopBar::gradientTopRow() const {
++	const auto full = _cachedGradient.height();
++	const auto shown = height() * style::DevicePixelRatio();
++	return std::clamp((full - shown) / 2, 0, full - 1);
++}
++
++QColor TopBar::colorAbove() const {
++	return (_hasGradientBg && !_cachedGradient.isNull())
++		? _cachedGradient.pixelColor(
++			_cachedGradient.width() / 2,
++			gradientTopRow())
++		: _solidBg.value_or(st::boxDividerBg->c);
++}
++
++void TopBar::paintAbove(QPainter &p, QRect band) const {
++	if (_hasGradientBg && !_cachedGradient.isNull()) {
++		p.drawImage(band, _cachedGradient, QRect(
++			0,
++			gradientTopRow(),
++			_cachedGradient.width(),
++			1));
++	} else if (_solidBg) {
++		p.fillRect(band, *_solidBg);
++	} else {
++		p.fillRect(band, st::boxDividerBg);
++	}
++}
++
+ void TopBar::resizeEvent(QResizeEvent *e) {
++	Tele::Mobile::EdgesChanged();
+ 	_cachedClipPath = QPainterPath();
+ 	const auto collectible = effectiveCollectible();
+ 	if (collectible && !_animatedPoints.empty()) {
+@@ -3186,6 +3221,10 @@ void TopBar::paintEvent(QPaintEvent *e) {
+ 				QSize(width(), maximumHeight()));
+ 		}
+ 	}
++	if (_cachedGradient.cacheKey() != _paintedAboveKey) {
++		_paintedAboveKey = _cachedGradient.cacheKey();
++		Tele::Mobile::EdgesChanged();
++	}
+ 	if (!_hasGradientBg) {
+ 		paintEdges(p, clipBounds);
+ 	} else {
+diff --git a/Telegram/SourceFiles/info/profile/info_profile_top_bar.h b/Telegram/SourceFiles/info/profile/info_profile_top_bar.h
+index 674d500932e85f05f456b00b2cd3e6d01c358fce..dabcc58121ed51fe766965b9c9cbd3591dbbd03b 100644
+--- a/Telegram/SourceFiles/info/profile/info_profile_top_bar.h
++++ b/Telegram/SourceFiles/info/profile/info_profile_top_bar.h
+@@ -175,6 +175,9 @@ private:
+ 		const QRect &clip,
+ 		const QBrush &brush) const;
+ 	void paintEdges(QPainter &p, const QRect &clip) const;
++	[[nodiscard]] int gradientTopRow() const;
++	[[nodiscard]] QColor colorAbove() const;
++	void paintAbove(QPainter &p, QRect band) const;
+ 	void updateLabelsPosition();
+ 	[[nodiscard]] float64 progressForHeight(int height) const;
+ 	[[nodiscard]] int titleMostLeft() const;
+@@ -350,6 +353,7 @@ private:
+ 
+ 	rpl::variable<float64> _progress = 0.;
+ 	bool _roundEdges = true;
++	qint64 _paintedAboveKey = 0;
+ 
+ 	rpl::variable<std::optional<QColor>> _edgeColor;
+ 	bool _hasGradientBg = false;
+diff --git a/Telegram/SourceFiles/intro/intro_widget.cpp b/Telegram/SourceFiles/intro/intro_widget.cpp
+index c25956866a59e500bac6efcfdd3e5f16adfa9e54..1dde56539f5ed126eea7dd6be7f18a8f95ec9f8f 100644
+--- a/Telegram/SourceFiles/intro/intro_widget.cpp
++++ b/Telegram/SourceFiles/intro/intro_widget.cpp
+@@ -39,6 +39,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "ui/wrap/fade_wrap.h"
+ #include "ui/ui_utility.h"
+ #include "tele/mobile/mobile_intro.h"
++#include "tele/mobile/mobile_window.h"
+ #include "window/section_widget.h"
+ #include "window/window_connecting_widget.h"
+ #include "window/window_controller.h"
+@@ -839,20 +840,23 @@ void Widget::updateControlsGeometry() {
+ 		_controlsTopFrom,
+ 		getStep()->hasCover() ? st::introCoverHeight : 0,
+ 		shown);
+-	_settings->moveToRight(skip, controlsTop + skip);
++	const auto insets = Tele::Mobile::SafeInsets();
++	Tele::Mobile::SetIntroCoverShown(
++		getStep()->hasCover() || _coverShownAnimation.animating());
++	_settings->moveToRight(insets.right() + skip, controlsTop + skip);
+ 	if (_testModeLabel) {
+ 		_testModeLabel->moveToRight(
+-			skip + _settings->width() + skip,
++			insets.right() + skip + _settings->width() + skip,
+ 			_settings->y()
+ 				+ (_settings->height()
+ 				- _testModeLabel->height()) / 2);
+ 	}
+ 	if (_update) {
+ 		_update->moveToRight(
+-			skip + _settings->width() + skip,
++			insets.right() + skip + _settings->width() + skip,
+ 			_settings->y());
+ 	}
+-	_back->moveToLeft(0, controlsTop);
++	_back->moveToLeft(insets.left(), controlsTop);
+ 
+ 	auto nextTopTo = getStep()->y()
+ 		+ getStep()->contentTop()
+@@ -917,6 +921,7 @@ void Widget::backRequested() {
+ }
+ 
+ Widget::~Widget() {
++	Tele::Mobile::SetIntroCoverShown(false);
+ 	for (auto step : base::take(_stepHistory)) {
+ 		delete step;
+ 	}
+diff --git a/Telegram/SourceFiles/mainwidget.cpp b/Telegram/SourceFiles/mainwidget.cpp
+index c86894967cf3f4e467d7ac72115deddd4c868362..f188a8f3d67454fe6e6ea30f7b38bf57483eaa83 100644
+--- a/Telegram/SourceFiles/mainwidget.cpp
++++ b/Telegram/SourceFiles/mainwidget.cpp
+@@ -91,6 +91,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "window/window_top_bar_wrap.h"
+ #include "tele/secret/secret_chats.h"
+ #include "tele/mobile/mobile_mode.h"
++#include "tele/mobile/mobile_window.h"
++#include "ui/ui_phone_mode.h"
+ #include "tele/tele_changelog_chat.h"
+ 
+ #include "styles/style_chat.h"
+@@ -2736,6 +2738,9 @@ void MainWidget::paintEvent(QPaintEvent *e) {
+ 	if (_showAnimation) {
+ 		auto p = QPainter(this);
+ 		_showAnimation->paintContents(p);
++	} else if (Ui::PhoneBarSkip()) {
++		auto p = QPainter(this);
++		Tele::Mobile::PaintBottomEdge(p, this);
+ 	}
+ }
+ 
+@@ -2936,7 +2941,11 @@ void MainWidget::updateControlsGeometry() {
+ 				_contentScrollAddToY);
+ 		}
+ 		_history->setGeometryWithTopMoved(
+-			mainSectionGeometry,
++			QRect(
++				mainSectionGeometry.topLeft(),
++				QSize(dialogsWidth, Tele::Mobile::SectionHeight(
++					_history.get(),
++					mainSectionGeometry.height()))),
+ 			_contentScrollAddToY);
+ 		if (_hider) _hider->setGeometry(0, 0, dialogsWidth, height());
+ 	} else {
+@@ -3010,7 +3019,9 @@ void MainWidget::updateControlsGeometry() {
+ 			_history->x(),
+ 			mainSectionTop,
+ 			_history->width(),
+-			height() - mainSectionTop);
++			Tele::Mobile::SectionHeight(
++				_mainSection.data(),
++				height() - mainSectionTop));
+ 		_mainSection->setGeometryWithTopMoved(
+ 			mainSectionGeometry,
+ 			_contentScrollAddToY);
+@@ -3023,6 +3034,7 @@ void MainWidget::updateControlsGeometry() {
+ 	_contentScrollAddToY = 0;
+ 
+ 	floatPlayerUpdatePositions();
++	Tele::Mobile::EdgesChanged();
+ }
+ 
+ void MainWidget::destroyThirdSection() {
+diff --git a/Telegram/SourceFiles/mainwindow.cpp b/Telegram/SourceFiles/mainwindow.cpp
+index 57081712d184480c077662a41f28ed5764b990f2..18569a860fa674403bfa651bcddc24c6b8700a0b 100644
+--- a/Telegram/SourceFiles/mainwindow.cpp
++++ b/Telegram/SourceFiles/mainwindow.cpp
+@@ -769,7 +769,9 @@ void MainWindow::updateControlsGeometry() {
+ 
+ 	const auto full = bodyWidget()->rect();
+ 	const auto body = Tele::Mobile::ContentRect(bodyWidget());
+-	if (_passcodeLock) _passcodeLock->setGeometry(body);
++	if (_passcodeLock) {
++		_passcodeLock->setGeometry(Tele::Mobile::LockRect(bodyWidget()));
++	}
+ 	if (_setupEmailLock) _setupEmailLock->setGeometry(body);
+ 	auto mainLeft = 0;
+ 	auto mainWidth = body.width();
+@@ -784,14 +786,15 @@ void MainWindow::updateControlsGeometry() {
+ 			body.x() + mainLeft,
+ 			body.y(),
+ 			mainWidth,
+-			body.height() });
++			Tele::Mobile::SessionRect(bodyWidget()).height() });
+ 	}
+-	if (_intro) _intro->setGeometry(body);
++	if (_intro) _intro->setGeometry(Tele::Mobile::WideRect(bodyWidget()));
+ 	if (_layer) _layer->setGeometry(full);
+ 	if (_mediaPreview) _mediaPreview->setGeometry(full);
+ 	if (_testingThemeWarning) _testingThemeWarning->setGeometry(full);
+ 
+ 	if (_main) _main->checkMainSectionToLayer();
++	Tele::Mobile::EdgesChanged();
+ }
+ 
+ void MainWindow::handleStartFiles(QStringList paths) {
+diff --git a/Telegram/SourceFiles/platform/ios/main_window_ios.h b/Telegram/SourceFiles/platform/ios/main_window_ios.h
+index 3fabc9ce3ffd5932a21c95f5bfdc40fa86f3d4e0..24fff4edf93be7ad1579a731a1723781d59a42d6 100644
+--- a/Telegram/SourceFiles/platform/ios/main_window_ios.h
++++ b/Telegram/SourceFiles/platform/ios/main_window_ios.h
+@@ -26,6 +26,8 @@ protected:
+ private:
+ 	void updateInterfaceStyle();
+ 
++	QColor _topColor;
++
+ };
+ 
+ [[nodiscard]] int32 ScreenNameChecksum(const QString &name);
+diff --git a/Telegram/SourceFiles/platform/ios/main_window_ios.mm b/Telegram/SourceFiles/platform/ios/main_window_ios.mm
+index 0b8d351155b6bfe52f49206ae7041cc2f5804f0d..d92168d9655bdd4b42a616a93fef42206f638a2e 100644
+--- a/Telegram/SourceFiles/platform/ios/main_window_ios.mm
++++ b/Telegram/SourceFiles/platform/ios/main_window_ios.mm
+@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "platform/ios/main_window_ios.h"
+ 
+ #include "base/qt_signal_producer.h"
++#include "tele/mobile/mobile_window.h"
+ #include "styles/palette.h"
+ 
+ #include <QtGui/QGuiApplication>
+@@ -16,6 +17,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include <UIKit/UIKit.h>
+ 
+ namespace Platform {
++namespace {
++
++constexpr auto kDarkTopGray = 140;
++
++} // namespace
+ 
+ MainWindow::MainWindow(not_null<Window::Controller*> controller)
+ : Window::MainWindow(controller) {
+@@ -27,6 +33,11 @@ void MainWindow::updateWindowIcon() {
+ }
+ 
+ void MainWindow::initHook() {
++	Tele::Mobile::TopColorValue(
++	) | rpl::on_next([=](QColor color) {
++		_topColor = color;
++		updateInterfaceStyle();
++	}, lifetime());
+ 	rpl::merge(
+ 		style::PaletteChanged(),
+ 		windowActiveValue() | rpl::to_empty,
+@@ -49,7 +60,7 @@ void MainWindow::closeWithoutDestroy() {
+ void MainWindow::updateInterfaceStyle() {
+ 	const auto view = reinterpret_cast<UIView*>(internalWinId());
+ 	UIViewController *root = view.window.rootViewController;
+-	const auto style = (st::windowBg->c.lightnessF() < 0.5)
++	const auto style = (qGray(_topColor.rgb()) < kDarkTopGray)
+ 		? UIUserInterfaceStyleDark
+ 		: UIUserInterfaceStyleLight;
+ 	if (root && root.overrideUserInterfaceStyle != style) {
+diff --git a/Telegram/SourceFiles/tele/mobile/mobile_window.cpp b/Telegram/SourceFiles/tele/mobile/mobile_window.cpp
+index fdaf56d048bd990b1b80f9f05225d2bb24347037..af216ba1f8dbbd34d9e4e63be67bc3ec433b1c39 100644
+--- a/Telegram/SourceFiles/tele/mobile/mobile_window.cpp
++++ b/Telegram/SourceFiles/tele/mobile/mobile_window.cpp
+@@ -2,22 +2,28 @@
+ 
+ #include "base/event_filter.h"
+ #include "base/qt_signal_producer.h"
+-#include "base/timer.h"
++#include "dialogs/dialogs_widget.h"
+ #include "info/info_section_widget.h"
+ #include "mainwidget.h"
+ #include "mainwindow.h"
+ #include "tele/mobile/mobile_mode.h"
++#include "ui/chat/chat_theme.h"
+ #include "ui/effects/animations.h"
+ #include "ui/ui_phone_mode.h"
+-#include "ui/ui_utility.h"
++#include "ui/widgets/elastic_scroll.h"
++#include "ui/widgets/scroll_area.h"
++#include "window/section_widget.h"
+ #include "window/window_session_controller.h"
+ 
+ #ifdef Q_OS_IOS
+ #include "ui/platform/ios/ui_window_insets_ios.h"
+ #endif // Q_OS_IOS
+ 
+-#include "styles/palette.h"
+-#include "styles/style_basic.h"
++#include "styles/style_chat.h"
++#include "styles/style_dialogs.h"
++#include "styles/style_info.h"
++#include "styles/style_intro.h"
++#include "styles/style_profile.h"
+ #include "styles/style_widgets.h"
+ #include "styles/style_window.h"
+ 
+@@ -30,8 +36,6 @@ namespace Tele::Mobile {
+ namespace {
+ 
+ constexpr auto kKeyboardDuration = crl::time(250);
+-constexpr auto kColorDuration = crl::time(120);
+-constexpr auto kSampleDelay = crl::time(80);
+ constexpr auto kKeyboardJump = 40;
+ 
+ #ifndef Q_OS_IOS
+@@ -40,6 +44,7 @@ constexpr auto kFakeKeyboardHeightWide = 209;
+ #endif // Q_OS_IOS
+ 
+ QMargins Safe;
++bool IntroCoverShown = false;
+ 
+ [[nodiscard]] rpl::producer<QMargins> SafeAreaValue(
+ 		not_null<MainWindow*> window) {
+@@ -86,136 +91,273 @@ QMargins Safe;
+ #endif // Q_OS_IOS
+ }
+ 
+-class Backdrop final : public Ui::RpWidget {
+-public:
+-	Backdrop(QWidget *parent, not_null<MainWindow*> window);
++struct Cover {
++	QPointer<QWidget> widget;
++	Fn<void(QPainter&, QRect)> paint;
++	Fn<QColor()> color;
++};
+ 
+-private:
+-	struct Edge {
+-		QColor from;
+-		QColor to;
+-		Ui::Animations::Simple animation;
+-	};
++std::vector<Cover> Covers;
+ 
+-	void paintEvent(QPaintEvent *e) override;
++[[nodiscard]] rpl::event_stream<> &EdgeChanges() {
++	static auto result = rpl::event_stream<>();
++	return result;
++}
+ 
+-	void scheduleSample();
+-	void sample();
+-	void updateEdges();
+-	void change(Edge &edge, QColor color);
+-	[[nodiscard]] QColor current(const Edge &edge) const;
++[[nodiscard]] Window::AbstractSectionWidget *ShownSection(
++		not_null<MainWidget*> main) {
++	for (const auto child : main->children()) {
++		const auto section = dynamic_cast<Window::AbstractSectionWidget*>(
++			child);
++		if (section && !section->isHidden()) {
++			return section;
++		}
++	}
++	return nullptr;
++}
+ 
+-	const not_null<MainWindow*> _window;
+-	base::Timer _timer;
+-	Edge _top;
+-	Edge _bottom;
++[[nodiscard]] rpl::variable<QColor> &TopColorNow() {
++	static auto result = rpl::variable<QColor>(st::windowBg->c);
++	return result;
++}
+ 
+-};
++[[nodiscard]] const Cover *ShownCover(
++		not_null<MainWidget*> main,
++		Window::AbstractSectionWidget *section) {
++	const auto i = ranges::find_if(Covers, [&](const Cover &cover) {
++		const auto widget = cover.widget.data();
++		return section
++			&& widget
++			&& section->isAncestorOf(widget)
++			&& widget->mapTo(main, QPoint()).y() == 0;
++	});
++	return (i != end(Covers)) ? &*i : nullptr;
++}
+ 
+-[[nodiscard]] QColor SamplePixel(not_null<QWidget*> widget, QPoint point) {
+-	const auto image = Ui::GrabWidgetToImage(
+-		widget,
+-		QRect(point, QSize(1, 1)));
+-	const auto result = image.pixelColor(0, 0);
+-	return (result.alpha() == 255) ? result : QColor();
++[[nodiscard]] bool ShowsMessages(
++		not_null<MainWidget*> main,
++		not_null<Window::AbstractSectionWidget*> section) {
++	return (section != main->firstSection())
++		&& !dynamic_cast<Dialogs::Widget*>(section.get())
++		&& !dynamic_cast<Info::SectionWidget*>(section.get());
+ }
+ 
+-[[nodiscard]] bool InfoShown(not_null<QWidget*> main) {
+-	return ranges::any_of(main->children(), [](QObject *child) {
+-		const auto info = dynamic_cast<Info::SectionWidget*>(child);
+-		return info && !info->isHidden();
+-	});
++[[nodiscard]] QWidget *MessagesScroll(not_null<QWidget*> section) {
++	auto result = (QWidget*)nullptr;
++	for (const auto child : section->children()) {
++		if (!dynamic_cast<Ui::ElasticScroll*>(child)
++			&& !dynamic_cast<Ui::ScrollArea*>(child)) {
++			continue;
++		}
++		const auto scroll = static_cast<QWidget*>(child);
++		if (!result || result->height() < scroll->height()) {
++			result = scroll;
++		}
++	}
++	return result;
+ }
+ 
+-Backdrop::Backdrop(QWidget *parent, not_null<MainWindow*> window)
+-: RpWidget(parent)
+-, _window(window)
+-, _timer([=] { sample(); }) {
+-	_top.from = _top.to = st::windowBg->c;
+-	_bottom.from = _bottom.to = st::windowBg->c;
++void PaintWallpaper(
++		QPainter &p,
++		not_null<MainWidget*> main,
++		not_null<Window::SessionController*> controller,
++		QPoint origin,
++		QRect area) {
++	const auto insets = Ui::PhoneInsets();
++	const auto fill = QSize(
++		main->width() + insets.left() + insets.right(),
++		main->height());
++	const auto shift = origin - QPoint(insets.left(), 0);
++	p.save();
++	p.setClipRect(area, Qt::IntersectClip);
++	p.translate(shift);
++	Window::SectionWidget::PaintBackground(
++		p,
++		controller->currentChatTheme(),
++		fill,
++		area.translated(-shift));
++	p.restore();
++}
++
++class Edges final : public Ui::RpWidget {
++public:
++	Edges(QWidget *parent, not_null<MainWindow*> window);
++
++private:
++	void paintEvent(QPaintEvent *e) override;
++
++	[[nodiscard]] QRect mainRect() const;
++	void refresh();
++	void updateAround();
++	void paintTop(QPainter &p, QRect band);
++	void paintSides(QPainter &p, QRect inner);
+ 
++	const not_null<MainWindow*> _window;
++	QPointer<QWidget> _scroll;
++	std::unique_ptr<QObject> _scrollFilter;
++	Ui::ChatTheme *_theme = nullptr;
++	rpl::lifetime _themeLifetime;
++	bool _refreshScheduled = false;
++
++};
++
++Edges::Edges(QWidget *parent, not_null<MainWindow*> window)
++: RpWidget(parent)
++, _window(window) {
+ 	setAttribute(Qt::WA_TransparentForMouseEvents);
+ 
+ 	window->bodyWidget()->sizeValue(
+ 	) | rpl::on_next([=](QSize size) {
+ 		resize(size);
+ 		lower();
+-		scheduleSample();
+ 	}, lifetime());
+ 
+-	rpl::merge(
+-		style::PaletteChanged(),
+-		Ui::PhoneInsetsValue() | rpl::to_empty
++	EdgeChanges().events(
+ 	) | rpl::on_next([=] {
+-		update();
+-		scheduleSample();
++		updateAround();
++		if (!std::exchange(_refreshScheduled, true)) {
++			crl::on_main(this, [=] {
++				_refreshScheduled = false;
++				refresh();
++				updateAround();
++			});
++		}
+ 	}, lifetime());
+ 
+-	base::install_event_filter(
+-		this,
+-		QCoreApplication::instance(),
+-		[=](not_null<QEvent*> e) {
+-			const auto type = e->type();
+-			if (type == QEvent::MouseButtonRelease
+-				|| type == QEvent::TouchEnd) {
+-				scheduleSample();
+-			}
+-			return base::EventFilterResult::Continue;
+-		});
++	style::PaletteChanged(
++	) | rpl::on_next([=] {
++		refresh();
++		updateAround();
++	}, lifetime());
+ }
+ 
+-void Backdrop::scheduleSample() {
+-	_timer.callOnce(st::slideDuration + kSampleDelay);
++QRect Edges::mainRect() const {
++	const auto main = _window->sessionContent();
++	return (main && !main->isHidden()) ? main->geometry() : QRect();
+ }
+ 
+-void Backdrop::updateEdges() {
++void Edges::refresh() {
+ 	const auto main = _window->sessionContent();
+-	if (!main || main->isHidden()) {
+-		update();
+-		return;
++	const auto section = main ? ShownSection(main) : nullptr;
++	const auto cover = main ? ShownCover(main, section) : nullptr;
++	TopColorNow() = cover
++		? cover->color()
++		: (!main && IntroCoverShown)
++		? st::introCoverTopBg->c
++		: st::windowBg->c;
++	const auto wide = section
++		&& (Ui::PhoneInsets().left() + Ui::PhoneInsets().right() > 0)
++		&& ShowsMessages(main, section);
++	const auto scroll = wide ? MessagesScroll(section) : nullptr;
++	if (_scroll != scroll) {
++		_scroll = scroll;
++		_scrollFilter = nullptr;
++		if (scroll) {
++			_scrollFilter = std::make_unique<QObject>();
++			base::install_event_filter(
++				_scrollFilter.get(),
++				scroll,
++				[=](not_null<QEvent*> e) {
++					if (e->type() == QEvent::Resize
++						|| e->type() == QEvent::Move) {
++						updateAround();
++					}
++					return base::EventFilterResult::Continue;
++				});
++		}
++	}
++	const auto theme = scroll
++		? _window->sessionController()->currentChatTheme().get()
++		: nullptr;
++	if (_theme != theme) {
++		_theme = theme;
++		_themeLifetime.destroy();
++		if (theme) {
++			theme->repaintBackgroundRequests(
++			) | rpl::on_next([=] {
++				updateAround();
++			}, _themeLifetime);
++		}
+ 	}
+-	const auto inner = rect().marginsRemoved(Ui::PhoneInsets());
+-	update(QRegion(rect()) - inner);
+ }
+ 
+-void Backdrop::sample() {
+-	updateEdges();
++void Edges::updateAround() {
++	update(QRegion(rect()) - mainRect());
++}
++
++void Edges::paintTop(QPainter &p, QRect band) {
+ 	const auto main = _window->sessionContent();
+-	if (!main || main->isHidden() || main->size().isEmpty()) {
+-		change(_top, st::windowBg->c);
+-		change(_bottom, st::windowBg->c);
+-		return;
+-	} else if (main->animatingShow()) {
+-		scheduleSample();
++	const auto section = ShownSection(main);
++	if (const auto cover = ShownCover(main, section)) {
++		cover->paint(p, band);
+ 		return;
+ 	}
+-	const auto x = main->width() / 2;
+-	change(_top, SamplePixel(main, { x, 0 }));
+-	const auto plain = !main->isMainSectionShown() || InfoShown(main);
+-	change(_bottom, plain
+-		? st::windowBg->c
+-		: SamplePixel(main, { x, main->height() - 1 }));
++	p.fillRect(band, (section && ShowsMessages(main, section))
++		? st::topBarBg
++		: dynamic_cast<Info::SectionWidget*>(section)
++		? st::infoTopBar.bg
++		: st::dialogsBg);
+ }
+ 
+-void Backdrop::change(Edge &edge, QColor color) {
+-	if (!color.isValid() || edge.to == color) {
++void Edges::paintSides(QPainter &p, QRect inner) {
++	const auto main = _window->sessionContent();
++	const auto section = ShownSection(main);
++	const auto fill = [&](int top, int bottom, const style::color &color) {
++		p.fillRect(0, top, inner.x(), bottom - top, color);
++		const auto right = inner.x() + inner.width();
++		p.fillRect(right, top, width() - right, bottom - top, color);
++	};
++	if (!section || !_scroll) {
++		fill(inner.y(), height(), dynamic_cast<Info::SectionWidget*>(section)
++			? st::profileBg
++			: st::dialogsBg);
+ 		return;
+ 	}
+-	edge.from = current(edge);
+-	edge.to = color;
+-	edge.animation.stop();
+-	edge.animation.start([=] { updateEdges(); }, 0., 1., kColorDuration);
+-}
+-
+-QColor Backdrop::current(const Edge &edge) const {
+-	return anim::color(edge.from, edge.to, edge.animation.value(1.));
++	const auto top = _scroll->mapTo(parentWidget(), QPoint()).y();
++	const auto bottom = top + _scroll->height();
++	fill(inner.y(), top, st::topBarBg);
++	fill(bottom, height(), st::historyComposeAreaBg);
++	const auto right = inner.x() + inner.width();
++	const auto paint = [&](int left, int till) {
++		if (left < till) {
++			PaintWallpaper(
++				p,
++				main,
++				_window->sessionController(),
++				inner.topLeft(),
++				QRect(left, top, till - left, bottom - top));
++		}
++	};
++	paint(0, inner.x());
++	paint(right, width());
+ }
+ 
+-void Backdrop::paintEvent(QPaintEvent *e) {
++void Edges::paintEvent(QPaintEvent *e) {
+ 	auto p = QPainter(this);
+-	const auto half = height() / 2;
+-	p.fillRect(0, 0, width(), half, current(_top));
+-	p.fillRect(0, half, width(), height() - half, current(_bottom));
++	const auto inner = mainRect();
++	if (inner.isEmpty()) {
++		p.fillRect(e->rect(), st::windowBg);
++		if (IntroCoverShown) {
++			p.fillRect(
++				0,
++				0,
++				width(),
++				Ui::PhoneInsets().top(),
++				st::introCoverTopBg);
++		}
++		return;
++	}
++	const auto below = inner.y() + inner.height();
++	p.fillRect(
++		0,
++		below,
++		width(),
++		height() - below,
++		st::historyComposeAreaBg);
++	paintTop(p, QRect(0, 0, width(), inner.y()));
++	if (inner.width() < width()) {
++		paintSides(p, inner);
++	}
+ 	const auto session = _window->sessionController();
+ 	if (const auto filters = session ? session->filtersWidth() : 0) {
+ 		const auto left = Ui::PhoneInsets().left() + filters;
+@@ -237,15 +379,12 @@ void SetupWindow(not_null<MainWindow*> window) {
+ 	const auto apply = [=] {
+ 		const auto keyboard = qRound(state->animation.value(state->keyboard));
+ 		auto insets = Safe;
+-		insets.setBottom(std::max(insets.bottom(), keyboard));
+-		Ui::SetPhoneInsets(insets);
++		insets.setBottom(std::max(Safe.bottom(), keyboard));
++		Ui::SetPhoneInsets(insets, std::max(Safe.bottom() - keyboard, 0));
+ 		static_cast<Window::MainWindow*>(window.get())
+ 			->updateControlsGeometry();
+ 	};
+-	const auto backdrop = Ui::CreateChild<Backdrop>(
+-		window->bodyWidget(),
+-		window);
+-	backdrop->show();
++	Ui::CreateChild<Edges>(window->bodyWidget(), window)->show();
+ 
+ 	base::qt_signal_producer(
+ 		static_cast<QApplication*>(QCoreApplication::instance()),
+@@ -257,6 +396,8 @@ void SetupWindow(not_null<MainWindow*> window) {
+ 	}, window->lifetime());
+ 
+ 	SafeAreaValue(window) | rpl::on_next([=](QMargins safe) {
++		const auto sideways = (safe.left() + safe.right() > 0);
++		safe.setTop(sideways ? 0 : (safe.top() * 4 / 5));
+ 		Safe = safe;
+ 		apply();
+ 	}, window->lifetime());
+@@ -288,6 +429,71 @@ QRect ContentRect(not_null<QWidget*> body) {
+ 	return body->rect().marginsRemoved(Ui::PhoneInsets());
+ }
+ 
++QRect SessionRect(not_null<QWidget*> body) {
++	return ContentRect(body).marginsAdded({ 0, 0, 0, Ui::PhoneEdge() });
++}
++
++QRect WideRect(not_null<QWidget*> body) {
++	const auto inner = ContentRect(body);
++	return QRect(0, inner.y(), body->width(), inner.height());
++}
++
++QRect LockRect(not_null<QWidget*> body) {
++	const auto covered = Ui::PhoneInsets().bottom() - Ui::PhoneEdge();
++	return body->rect().marginsRemoved({ 0, 0, 0, covered });
++}
++
++int SectionHeight(not_null<QWidget*> section, int height) {
++	return dynamic_cast<Info::SectionWidget*>(section.get())
++		? height
++		: (height - Ui::PhoneBarSkip());
++}
++
++void PaintBottomEdge(QPainter &p, not_null<MainWidget*> main) {
++	const auto skip = Ui::PhoneBarSkip();
++	const auto section = skip ? ShownSection(main) : nullptr;
++	if (!section || !ShowsMessages(main, section)) {
++		return;
++	}
++	const auto band = QRect(0, main->height() - skip, main->width(), skip);
++	const auto scroll = MessagesScroll(section);
++	const auto bottom = scroll
++		? (scroll->mapTo(main, QPoint()).y() + scroll->height())
++		: 0;
++	if (bottom == band.y()) {
++		PaintWallpaper(p, main, section->controller(), {}, band);
++	} else {
++		p.fillRect(band, st::historyComposeAreaBg);
++	}
++}
++
++void RegisterCover(
++		not_null<QWidget*> widget,
++		Fn<void(QPainter&, QRect)> paint,
++		Fn<QColor()> color) {
++	if (!Enabled()) {
++		return;
++	}
++	Covers.erase(ranges::remove_if(Covers, [](const Cover &cover) {
++		return !cover.widget;
++	}), end(Covers));
++	Covers.push_back({ widget.get(), std::move(paint), std::move(color) });
++}
++
++void SetIntroCoverShown(bool shown) {
++	if (std::exchange(IntroCoverShown, shown) != shown) {
++		EdgesChanged();
++	}
++}
++
++rpl::producer<QColor> TopColorValue() {
++	return TopColorNow().value();
++}
++
++void EdgesChanged() {
++	EdgeChanges().fire({});
++}
++
+ QMargins SafeInsets() {
+ 	return Safe;
+ }
+diff --git a/Telegram/SourceFiles/tele/mobile/mobile_window.h b/Telegram/SourceFiles/tele/mobile/mobile_window.h
+index 8afe6dba1e953a10a58bf4ca5e1094473ffdfc29..dae3fdd92e0890ceb83aef22b926f1212f72bc6f 100644
+--- a/Telegram/SourceFiles/tele/mobile/mobile_window.h
++++ b/Telegram/SourceFiles/tele/mobile/mobile_window.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++class MainWidget;
+ class MainWindow;
+ 
+ namespace Tele::Mobile {
+@@ -7,6 +8,20 @@ namespace Tele::Mobile {
+ void SetupWindow(not_null<MainWindow*> window);
+ 
+ [[nodiscard]] QRect ContentRect(not_null<QWidget*> body);
++[[nodiscard]] QRect SessionRect(not_null<QWidget*> body);
++[[nodiscard]] QRect WideRect(not_null<QWidget*> body);
++[[nodiscard]] QRect LockRect(not_null<QWidget*> body);
+ [[nodiscard]] QMargins SafeInsets();
+ 
++[[nodiscard]] int SectionHeight(not_null<QWidget*> section, int height);
++void PaintBottomEdge(QPainter &p, not_null<MainWidget*> main);
++
++void RegisterCover(
++	not_null<QWidget*> widget,
++	Fn<void(QPainter&, QRect)> paint,
++	Fn<QColor()> color);
++[[nodiscard]] rpl::producer<QColor> TopColorValue();
++void SetIntroCoverShown(bool shown);
++void EdgesChanged();
++
+ } // namespace Tele::Mobile
+diff --git a/Telegram/SourceFiles/window/section_widget.cpp b/Telegram/SourceFiles/window/section_widget.cpp
+index c0249a88e64197fafe076ea1f79852d2badee97a..675c2607f4421e26e8085320569f27b70ab95b4b 100644
+--- a/Telegram/SourceFiles/window/section_widget.cpp
++++ b/Telegram/SourceFiles/window/section_widget.cpp
+@@ -30,6 +30,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "ui/text/text_custom_emoji.h"
+ #include "ui/toast/toast.h"
+ #include "ui/painter.h"
++#include "ui/ui_phone_mode.h"
+ #include "ui/ui_utility.h"
+ #include "window/themes/window_theme.h"
+ #include "window/section_memento.h"
+@@ -343,9 +344,12 @@ void SectionWidget::PaintBackground(
+ 		not_null<Ui::ChatTheme*> theme,
+ 		not_null<QWidget*> widget,
+ 		QRect clip) {
++	const auto insets = Ui::PhoneInsets();
+ 	if (const auto id = theme->background().giftId) {
+ 		const auto fillHeight = controller->content()->height();
+-		const auto fill = QSize(widget->width(), fillHeight);
++		const auto fill = QSize(
++			widget->width() + insets.left() + insets.right(),
++			fillHeight);
+ 		const auto &state = theme->backgroundState(fill);
+ 		const auto make = [&] {
+ 			return MakeWrappedEmoji<Ui::Text::LimitedLoopsEmoji>(
+@@ -363,6 +367,23 @@ void SectionWidget::PaintBackground(
+ 		}
+ 	}
+ 
++	if (insets.left() || insets.right()) {
++		const auto shift = QPoint(
++			-insets.left(),
++			controller->content()->backgroundFromY());
++		auto p = QPainter(widget);
++		p.translate(shift);
++		PaintBackground(
++			p,
++			theme,
++			QSize(
++				widget->width() + insets.left() + insets.right(),
++				controller->content()->height()),
++			clip.translated(-shift),
++			controller->isGifPausedAtLeastFor(GifPauseReason::Any));
++		return;
++	}
++
+ 	PaintBackground(
+ 		theme,
+ 		widget,
+diff --git a/Telegram/SourceFiles/window/window_main_menu.cpp b/Telegram/SourceFiles/window/window_main_menu.cpp
+index 2f3f2109e6ae63d8468c7e81c9c35a6abbb990a0..6da5f6ac119cc98c11e6215542001259488788d0 100644
+--- a/Telegram/SourceFiles/window/window_main_menu.cpp
++++ b/Telegram/SourceFiles/window/window_main_menu.cpp
+@@ -386,8 +386,8 @@ MainMenu::MainMenu(
+ 
+ 	_footer->heightValue(
+ 	) | rpl::on_next([=] {
+-		_telegram->moveToLeft(st::mainMenuFooterLeft, _footer->height() - st::mainMenuTelegramBottom - _telegram->height());
+-		_version->moveToLeft(st::mainMenuFooterLeft, _footer->height() - st::mainMenuVersionBottom - _version->height());
++		_telegram->moveToLeft(st::mainMenuFooterLeft, _footer->height() - Ui::PhoneBarSkip() - st::mainMenuTelegramBottom - _telegram->height());
++		_version->moveToLeft(st::mainMenuFooterLeft, _footer->height() - Ui::PhoneBarSkip() - st::mainMenuVersionBottom - _version->height());
+ 	}, _footer->lifetime());
+ 
+ 	rpl::combine(
+@@ -667,7 +667,10 @@ void MainMenu::parentResized() {
+ 	const auto insets = Ui::PhoneInsets();
+ 	resize(
+ 		st::mainMenuWidth,
+-		parentWidget()->height() - insets.top() - insets.bottom());
++		parentWidget()->height()
++			- insets.top()
++			- insets.bottom()
++			+ Ui::PhoneEdge());
+ }
+ 
+ void MainMenu::showFinished() {
+@@ -951,7 +954,7 @@ void MainMenu::updateInnerControlsGeometry() {
+ 	const auto available = height() - st::mainMenuCoverHeight - contentHeight;
+ 	const auto footerHeight = std::max(
+ 		available,
+-		st::mainMenuFooterHeightMin);
++		st::mainMenuFooterHeightMin + Ui::PhoneBarSkip());
+ 	if (_footer->height() != footerHeight) {
+ 		_footer->resize(_footer->width(), footerHeight);
+ 	}

@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 09:06:21 +0300
+Subject: [PATCH] feat: use the whole phone screen
+
+---
+ ui/layers/layer_widget.cpp    |  4 ++--
+ ui/ui_phone_mode.cpp          | 30 +++++++++++++++++++++++++++++-
+ ui/ui_phone_mode.h            |  7 ++++++-
+ ui/widgets/elastic_scroll.cpp | 14 +++++++++++++-
+ ui/widgets/elastic_scroll.h   |  1 +
+ 5 files changed, 51 insertions(+), 5 deletions(-)
+
+diff --git a/ui/layers/layer_widget.cpp b/ui/layers/layer_widget.cpp
+index be09a6fe18514ecf6831e1f7ad3212f769e92724..07b11fac292985ad05a81b43b85c1c8e8a3386fb 100644
+--- a/ui/layers/layer_widget.cpp
++++ b/ui/layers/layer_widget.cpp
+@@ -236,11 +236,11 @@ void LayerStackWidget::BackgroundWidget::paintPhoneMainMenu(
+ 		QPainter &p,
+ 		int right) {
+ 	const auto insets = PhoneInsets();
+-	const auto bottom = height() - insets.bottom();
++	const auto bottom = height() - insets.bottom() + PhoneEdge();
+ 	p.setOpacity(1.);
+ 	p.fillRect(myrtlrect(0, 0, right, insets.top()), st::mainMenuBg);
+ 	p.fillRect(
+-		myrtlrect(0, bottom, right, insets.bottom()),
++		myrtlrect(0, bottom, right, height() - bottom),
+ 		st::mainMenuBg);
+ 	if (!_mainMenuCache.isNull()) {
+ 		p.drawPixmap(
+diff --git a/ui/ui_phone_mode.cpp b/ui/ui_phone_mode.cpp
+index 0fb8d8616bac4df653161981605c18dc0a82e616..582165e3678a9cde9e9c0a198cab93794ac3a4d4 100644
+--- a/ui/ui_phone_mode.cpp
++++ b/ui/ui_phone_mode.cpp
+@@ -28,6 +28,11 @@ QSize PhoneViewportNow;
+ 	return result;
+ }
+ 
++[[nodiscard]] rpl::variable<int> &PhoneEdgeNow() {
++	static auto result = rpl::variable<int>();
++	return result;
++}
++
+ } // namespace
+ 
+ void SetPhoneMode(bool enabled) {
+@@ -38,7 +43,8 @@ bool PhoneMode() {
+ 	return PhoneModeEnabled;
+ }
+ 
+-void SetPhoneInsets(QMargins insets) {
++void SetPhoneInsets(QMargins insets, int edge) {
++	PhoneEdgeNow() = edge;
+ 	PhoneInsetsNow() = insets;
+ }
+ 
+@@ -63,6 +69,28 @@ QRect PhoneAvailableGeometry(const QWidget *inside, QRect screen) {
+ 		.intersected(screen);
+ }
+ 
++int PhoneEdge() {
++	return PhoneEdgeNow().current();
++}
++
++rpl::producer<int> PhoneEdgeValue() {
++	return PhoneEdgeNow().value();
++}
++
++int PhoneBarSkip() {
++	return PhoneEdge() * 3 / 5;
++}
++
++int PhoneEdgeOverlap(not_null<const QWidget*> widget) {
++	const auto edge = PhoneEdge();
++	if (!edge) {
++		return 0;
++	}
++	const auto window = widget->window();
++	const auto bottom = widget->mapTo(window, QPoint(0, widget->height()));
++	return std::clamp(edge - (window->height() - bottom.y()), 0, edge);
++}
++
+ void SetPhoneViewport(QSize size) {
+ 	PhoneViewportNow = size;
+ }
+diff --git a/ui/ui_phone_mode.h b/ui/ui_phone_mode.h
+index 2f94c308160c94ad762c4936c333e174015117b4..8f0f0b674915f224ea6fc21e757f262bf0258aa8 100644
+--- a/ui/ui_phone_mode.h
++++ b/ui/ui_phone_mode.h
+@@ -21,13 +21,18 @@ namespace Ui {
+ void SetPhoneMode(bool enabled);
+ [[nodiscard]] bool PhoneMode();
+ 
+-void SetPhoneInsets(QMargins insets);
++void SetPhoneInsets(QMargins insets, int edge);
+ [[nodiscard]] QMargins PhoneInsets();
+ [[nodiscard]] rpl::producer<QMargins> PhoneInsetsValue();
+ [[nodiscard]] QRect PhoneAvailableGeometry(
+ 	const QWidget *inside,
+ 	QRect screen);
+ 
++[[nodiscard]] int PhoneEdge();
++[[nodiscard]] rpl::producer<int> PhoneEdgeValue();
++[[nodiscard]] int PhoneBarSkip();
++[[nodiscard]] int PhoneEdgeOverlap(not_null<const QWidget*> widget);
++
+ void SetPhoneViewport(QSize size);
+ [[nodiscard]] QSize PhoneViewport();
+ [[nodiscard]] int PhoneBoxWidth(int width);
+diff --git a/ui/widgets/elastic_scroll.cpp b/ui/widgets/elastic_scroll.cpp
+index fa638a2f1b44539499c6e9ec15bd6e8ebd261908..3e3fec3b7536e8521532fba470a8feb8b8ae2107 100644
+--- a/ui/widgets/elastic_scroll.cpp
++++ b/ui/widgets/elastic_scroll.cpp
+@@ -415,6 +415,17 @@ ElasticScroll::ElasticScroll(
+ 	) | rpl::on_next([=](int from) {
+ 		tryScrollTo(from, false);
+ 	}, _bar->lifetime());
++
++	if (_vertical && PhoneMode()) {
++		PhoneEdgeValue(
++		) | rpl::on_next([=] {
++			const auto edge = PhoneEdgeOverlap(this);
++			if (_phoneEdge != edge) {
++				_phoneEdge = edge;
++				updateState();
++			}
++		}, lifetime());
++	}
+ }
+ 
+ ElasticScroll::~ElasticScroll() {
+@@ -732,7 +743,7 @@ int ElasticScroll::scrollWidth() const {
+ int ElasticScroll::scrollHeight() const {
+ 	return (!_vertical || !_widget)
+ 		? height()
+-		: std::max(_widget->height(), height());
++		: std::max(_widget->height() + _phoneEdge, height());
+ }
+ 
+ int ElasticScroll::scrollLeftMax() const {
+@@ -1643,6 +1654,7 @@ void ElasticScroll::setContentBottomInset(int inset) {
+ }
+ 
+ void ElasticScroll::resizeEvent(QResizeEvent *e) {
++	_phoneEdge = PhoneEdgeOverlap(this);
+ 	const auto rtl = (layoutDirection() == Qt::RightToLeft);
+ 	_bar->setGeometry(_vertical
+ 		? QRect(
+diff --git a/ui/widgets/elastic_scroll.h b/ui/widgets/elastic_scroll.h
+index e400d44954ab5ac502fc8ef5c0284c5546a4a860..9faa3e8095b2ffebea8ba979fbd5513c96b81eca 100644
+--- a/ui/widgets/elastic_scroll.h
++++ b/ui/widgets/elastic_scroll.h
+@@ -345,6 +345,7 @@ private:
+ 	int _barTopInset = 0;
+ 	int _barBottomInset = 0;
+ 	int _contentBottomInset = 0;
++	int _phoneEdge = 0;
+ 	ScrollState _state;
+ 
+ 	base::Timer _touchTimer;
