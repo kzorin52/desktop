@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 14:50:19 +0300
+Subject: [PATCH] feat: build shared phone code, calls and web views
+
+---
+ external/kcoreaddons/CMakeLists.txt           |  6 ++--
+ .../headers/{ios => mobile}/ksandbox.h        |  0
+ external/webrtc/CMakeLists.txt                | 16 +++++++--
+ nice_target_sources.cmake                     | 21 ++++++++++++
+ options.cmake                                 |  9 +++++
+ options_android.cmake                         | 34 +++++++++++++++++++
+ options_ios.cmake                             |  4 +++
+ validate_special_target.cmake                 | 20 +++++++++++
+ variables.cmake                               |  5 +--
+ 9 files changed, 107 insertions(+), 8 deletions(-)
+ rename external/kcoreaddons/headers/{ios => mobile}/ksandbox.h (100%)
+ create mode 100644 options_android.cmake
+
+diff --git a/external/kcoreaddons/CMakeLists.txt b/external/kcoreaddons/CMakeLists.txt
+index f22ae1bc97aca5f07935b8d81fcf8d799468dbf2..7f9be116b343927e743d75218e69179ca40d33be 100644
+--- a/external/kcoreaddons/CMakeLists.txt
++++ b/external/kcoreaddons/CMakeLists.txt
+@@ -21,8 +21,8 @@ init_target(external_kcoreaddons_bundled "(external)")
+ set(kcoreaddons_loc ${third_party_loc}/kcoreaddons)
+ set(kcoreaddons_src ${kcoreaddons_loc}/src/lib)
+ set(kcoreaddons_util ${kcoreaddons_src}/util)
+-if (DESKTOP_APP_IOS)
+-    set(kcoreaddons_util ${CMAKE_CURRENT_SOURCE_DIR}/headers/ios)
++if (DESKTOP_APP_MOBILE)
++    set(kcoreaddons_util ${CMAKE_CURRENT_SOURCE_DIR}/headers/mobile)
+ endif()
+ 
+ nice_target_sources(external_kcoreaddons_bundled ${kcoreaddons_src}
+@@ -50,7 +50,7 @@ if (NOT LINUX)
+     )
+ endif()
+ 
+-if (DESKTOP_APP_IOS)
++if (DESKTOP_APP_MOBILE)
+     remove_target_sources(external_kcoreaddons_bundled ${kcoreaddons_src}
+         util/ksandbox.cpp
+         util/ksandbox.h
+diff --git a/external/kcoreaddons/headers/ios/ksandbox.h b/external/kcoreaddons/headers/mobile/ksandbox.h
+similarity index 100%
+rename from external/kcoreaddons/headers/ios/ksandbox.h
+rename to external/kcoreaddons/headers/mobile/ksandbox.h
+diff --git a/external/webrtc/CMakeLists.txt b/external/webrtc/CMakeLists.txt
+index 7278ef7cf824df770d8d698f3fc40e9f0785d112..4dcf4bb81706a6aaad7d0fb8ed9c2459c1b37b76 100644
+--- a/external/webrtc/CMakeLists.txt
++++ b/external/webrtc/CMakeLists.txt
+@@ -7,9 +7,7 @@
+ add_library(external_webrtc INTERFACE IMPORTED GLOBAL)
+ add_library(desktop-app::external_webrtc ALIAS external_webrtc)
+ 
+-if (DESKTOP_APP_IOS)
+-    return()
+-elseif (DESKTOP_APP_USE_PACKAGED OR LINUX)
++if (DESKTOP_APP_USE_PACKAGED OR LINUX)
+     find_package(tg_owt REQUIRED)
+     target_link_libraries(external_webrtc INTERFACE tg_owt::tg_owt)
+     return()
+@@ -53,6 +51,18 @@ else()
+             WEBRTC_MAC
+         )
+     endif()
++    if (DESKTOP_APP_IOS)
++        target_compile_definitions(external_webrtc
++        INTERFACE
++            WEBRTC_IOS
++        )
++    elseif (DESKTOP_APP_ANDROID)
++        target_compile_definitions(external_webrtc
++        INTERFACE
++            WEBRTC_LINUX
++            WEBRTC_ANDROID
++        )
++    endif()
+ 
+     target_compile_definitions(external_webrtc
+     INTERFACE
+diff --git a/nice_target_sources.cmake b/nice_target_sources.cmake
+index db399534c77b6a4916b8dfec32f7039de1dc0867..503d5d6b7cce8e8865007da33994d74b8ead9d25 100644
+--- a/nice_target_sources.cmake
++++ b/nice_target_sources.cmake
+@@ -13,6 +13,7 @@ function(nice_target_sources target_name src_loc)
+     set(not_mac_sources "")
+     set(not_linux_sources "")
+     set(not_ios_sources "")
++    set(not_android_sources "")
+     foreach (entry ${ARGN})
+         if (${entry} STREQUAL "PRIVATE" OR ${entry} STREQUAL "PUBLIC" OR ${entry} STREQUAL "INTERFACE")
+             set(writing_now ${entry})
+@@ -22,18 +23,31 @@ function(nice_target_sources target_name src_loc)
+                 list(APPEND not_mac_sources ${full_name})
+                 list(APPEND not_linux_sources ${full_name})
+                 list(APPEND not_ios_sources ${full_name})
++                list(APPEND not_android_sources ${full_name})
+             elseif (${entry} MATCHES "(^|/)mac/" OR ${entry} MATCHES "(^|/)darwin/" OR ${entry} MATCHES "(^|/)osx/" OR ${entry} MATCHES "[_\\/]mac\\." OR ${entry} MATCHES "[_\\/]darwin\\." OR ${entry} MATCHES "[_\\/]osx\\.")
+                 list(APPEND not_win_sources ${full_name})
+                 list(APPEND not_linux_sources ${full_name})
+                 list(APPEND not_ios_sources ${full_name})
++                list(APPEND not_android_sources ${full_name})
+             elseif (${entry} MATCHES "(^|/)linux/" OR ${entry} MATCHES "[_\\/]linux\\.")
+                 list(APPEND not_win_sources ${full_name})
+                 list(APPEND not_mac_sources ${full_name})
+                 list(APPEND not_ios_sources ${full_name})
++                list(APPEND not_android_sources ${full_name})
+             elseif (${entry} MATCHES "(^|/)ios/" OR ${entry} MATCHES "[_\\/]ios\\.")
+                 list(APPEND not_win_sources ${full_name})
+                 list(APPEND not_mac_sources ${full_name})
+                 list(APPEND not_linux_sources ${full_name})
++                list(APPEND not_android_sources ${full_name})
++            elseif (${entry} MATCHES "(^|/)android/" OR ${entry} MATCHES "[_\\/]android\\.")
++                list(APPEND not_win_sources ${full_name})
++                list(APPEND not_mac_sources ${full_name})
++                list(APPEND not_linux_sources ${full_name})
++                list(APPEND not_ios_sources ${full_name})
++            elseif (${entry} MATCHES "(^|/)platform/mobile/" OR ${entry} MATCHES "_mobile\\.")
++                list(APPEND not_win_sources ${full_name})
++                list(APPEND not_mac_sources ${full_name})
++                list(APPEND not_linux_sources ${full_name})
+             elseif (${entry} MATCHES "(^|/)posix/" OR ${entry} MATCHES "[_\\/]posix\\.")
+                 list(APPEND not_win_sources ${full_name})
+             endif()
+@@ -69,6 +83,9 @@ function(nice_target_sources target_name src_loc)
+     elseif (DESKTOP_APP_IOS)
+         set_source_files_properties(${not_ios_sources} PROPERTIES HEADER_FILE_ONLY TRUE)
+         set_source_files_properties(${not_ios_sources} PROPERTIES SKIP_AUTOGEN TRUE)
++    elseif (DESKTOP_APP_ANDROID)
++        set_source_files_properties(${not_android_sources} PROPERTIES HEADER_FILE_ONLY TRUE)
++        set_source_files_properties(${not_android_sources} PROPERTIES SKIP_AUTOGEN TRUE)
+     elseif (APPLE)
+         set_source_files_properties(${not_mac_sources} PROPERTIES HEADER_FILE_ONLY TRUE)
+         set_source_files_properties(${not_mac_sources} PROPERTIES SKIP_AUTOGEN TRUE)
+@@ -105,6 +122,10 @@ function(nice_platform_name_matches out_var name)
+             set(_nice_result FALSE)
+         elseif ("${_nice_token}" STREQUAL "ios" AND NOT DESKTOP_APP_IOS)
+             set(_nice_result FALSE)
++        elseif ("${_nice_token}" STREQUAL "android" AND NOT DESKTOP_APP_ANDROID)
++            set(_nice_result FALSE)
++        elseif ("${_nice_token}" STREQUAL "mobile" AND NOT DESKTOP_APP_MOBILE)
++            set(_nice_result FALSE)
+         elseif ("${_nice_token}" STREQUAL "linux" AND NOT LINUX)
+             set(_nice_result FALSE)
+         elseif ("${_nice_token}" STREQUAL "posix" AND WIN32)
+diff --git a/options.cmake b/options.cmake
+index cf18825ca7a2d58cb955345032e69872877adfde..b5c16a65e9f865192a7b0ed2d43240cef7bf1fd0 100644
+--- a/options.cmake
++++ b/options.cmake
+@@ -22,10 +22,19 @@ if (DESKTOP_APP_DISABLE_PRIVATE_QT_API)
+     )
+ endif()
+ 
++if (DESKTOP_APP_MOBILE)
++    target_compile_definitions(common_options
++    INTERFACE
++        DESKTOP_APP_MOBILE
++    )
++endif()
++
+ if (WIN32)
+     include(cmake/options_win.cmake)
+ elseif (DESKTOP_APP_IOS)
+     include(cmake/options_ios.cmake)
++elseif (DESKTOP_APP_ANDROID)
++    include(cmake/options_android.cmake)
+ elseif (APPLE)
+     include(cmake/options_mac.cmake)
+ elseif (LINUX)
+diff --git a/options_android.cmake b/options_android.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab6a09e5af3c3afc1734ca66d5e9308a3146bfb7
+--- /dev/null
++++ b/options_android.cmake
+@@ -0,0 +1,34 @@
++# This file is part of Desktop App Toolkit,
++# a set of libraries for developing nice desktop applications.
++#
++# For license and copyright information please follow this link:
++# https://github.com/desktop-app/legal/blob/master/LEGAL
++
++target_include_directories(common_options SYSTEM
++INTERFACE
++    ${libs_loc}/local/include
++)
++
++target_compile_options(common_options
++INTERFACE
++    -pipe
++    -Wall
++    -Wextra
++    -fPIC
++    -fvisibility-inlines-hidden
++    -fvisibility=hidden
++    -Wno-unused-variable
++    -Wno-unused-parameter
++    -Wno-unused-function
++    -Wno-deprecated-this-capture
++    -Wno-switch
++    -Wno-missing-field-initializers
++    -Wno-sign-compare
++)
++
++target_link_libraries(common_options
++INTERFACE
++    android
++    log
++    dl
++)
+diff --git a/options_ios.cmake b/options_ios.cmake
+index 612967cb185eec2406cd3d44e40bbdf8bcf2bb53..49beed88aeae549c2480fe9c720d6ef2ba234ff7 100644
+--- a/options_ios.cmake
++++ b/options_ios.cmake
+@@ -42,7 +42,11 @@ INTERFACE
+     CoreVideo
+     CoreAudio
+     CoreHaptics
++    BackgroundTasks
++    PushKit
++    CallKit
+     CoreLocation
++    CoreMotion
+     AudioToolbox
+     VideoToolbox
+     AVFoundation
+diff --git a/validate_special_target.cmake b/validate_special_target.cmake
+index 81843c48dffce1ffc7d76b56ec65f4eaa9aa95ba..fd4846ed4739519df88c36092b02bc47bdc1cb4c 100644
+--- a/validate_special_target.cmake
++++ b/validate_special_target.cmake
+@@ -13,6 +13,16 @@ if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+     set(DESKTOP_APP_IOS ON)
+ endif()
+ 
++set(DESKTOP_APP_ANDROID OFF)
++if (CMAKE_SYSTEM_NAME STREQUAL "Android" OR ANDROID_ABI)
++    set(DESKTOP_APP_ANDROID ON)
++endif()
++
++set(DESKTOP_APP_MOBILE OFF)
++if (DESKTOP_APP_IOS OR DESKTOP_APP_ANDROID)
++    set(DESKTOP_APP_MOBILE ON)
++endif()
++
+ if (DESKTOP_APP_IOS)
+     if (CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+         set(ios_sdk iphonesimulator)
+@@ -21,6 +31,9 @@ if (DESKTOP_APP_IOS)
+     endif()
+     set(DESKTOP_APP_IOS_LIBS "$ENV{HOME}/tele-ios/libs/${ios_sdk}" CACHE PATH "Folder with the libraries built for the target iOS SDK.")
+     get_filename_component(libs_loc "${DESKTOP_APP_IOS_LIBS}" REALPATH)
++elseif (DESKTOP_APP_ANDROID)
++    set(DESKTOP_APP_ANDROID_LIBS "" CACHE PATH "Folder with the libraries built for the target Android ABI.")
++    get_filename_component(libs_loc "${DESKTOP_APP_ANDROID_LIBS}" REALPATH)
+ else()
+     get_filename_component(libs_loc "../Libraries" REALPATH)
+ endif()
+@@ -42,6 +55,10 @@ if (DESKTOP_APP_IOS)
+     endif()
+     set(CMAKE_OSX_DEPLOYMENT_TARGET 18.0 CACHE STRING "Minimum iOS deployment version")
+     set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "Target iOS architectures")
++elseif (DESKTOP_APP_ANDROID)
++    if (DESKTOP_APP_USE_PACKAGED OR DESKTOP_APP_ANDROID_LIBS STREQUAL "")
++        message(FATAL_ERROR "No Android libraries in '${DESKTOP_APP_ANDROID_LIBS}', set DESKTOP_APP_ANDROID_LIBS.")
++    endif()
+ elseif (APPLE AND NOT DESKTOP_APP_USE_PACKAGED)
+     set(macos_deployment_target 10.13)
+     if (NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+@@ -92,6 +109,9 @@ elseif (APPLE)
+         AND NOT DESKTOP_APP_SPECIAL_TARGET STREQUAL "mac")
+         report_bad_special_target()
+     endif()
++elseif (DESKTOP_APP_ANDROID)
++    set(LINUX 0)
++    report_bad_special_target()
+ else()
+     set(LINUX 1)
+     if (NOT DESKTOP_APP_SPECIAL_TARGET STREQUAL "linux")
+diff --git a/variables.cmake b/variables.cmake
+index 40eefab5db943b33ca2145ee9aedb0999a3545a8..d159d5154ebd4a4c627e5814d4546e23715ea303 100644
+--- a/variables.cmake
++++ b/variables.cmake
+@@ -50,10 +50,9 @@ else()
+     set(DESKTOP_APP_MAC_ARCH)
+ endif()
+ 
+-if (DESKTOP_APP_IOS)
++if (DESKTOP_APP_MOBILE)
+     set(DESKTOP_APP_DISABLE_AUTOUPDATE ON)
+     set(DESKTOP_APP_DISABLE_CRASH_REPORTS ON)
+-    set(DESKTOP_APP_DISABLE_SWIFT6 ON CACHE BOOL "Disable local on-device translation (build without Swift 6 on macOS).")
+ endif()
+ 
+ set(add_hunspell_library 0)
+@@ -108,6 +107,8 @@ if (build_win64)
+     get_filename_component(libs_loc "../Libraries/win64" REALPATH)
+ elseif (DESKTOP_APP_IOS)
+     get_filename_component(libs_loc "${DESKTOP_APP_IOS_LIBS}" REALPATH)
++elseif (DESKTOP_APP_ANDROID)
++    get_filename_component(libs_loc "${DESKTOP_APP_ANDROID_LIBS}" REALPATH)
+ else()
+     get_filename_component(libs_loc "../Libraries" REALPATH)
+ endif()

@@ -1,0 +1,500 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 14:50:20 +0300
+Subject: [PATCH] feat: share phone code between ios and android
+
+---
+ CMakeLists.txt                                |  8 ++-
+ base/crash_report_writer.cpp                  | 12 ++--
+ base/options.cpp                              |  2 +-
+ base/platform/android/base_info_android.h     | 16 +++++
+ base/platform/base_platform_info.h            |  8 ++-
+ base/platform/ios/base_file_utilities_ios.mm  | 70 -------------------
+ base/platform/ios/base_info_ios.h             | 37 +---------
+ .../ios/base_system_media_controls_ios.mm     |  5 +-
+ base/platform/linux/base_info_linux.h         |  2 +
+ base/platform/mac/base_info_mac.h             |  2 +
+ .../base_global_shortcuts_mobile.cpp}         |  0
+ base/platform/mobile/base_info_mobile.h       | 44 ++++++++++++
+ .../base_last_input_mobile.cpp}               |  0
+ .../base_layout_switch_mobile.cpp}            |  0
+ base/platform/win/base_info_win.h             |  2 +
+ base/screen_reader_state.cpp                  |  4 +-
+ base/single_instance.cpp                      |  4 --
+ base/unixtime.cpp                             |  4 ++
+ 18 files changed, 97 insertions(+), 123 deletions(-)
+ create mode 100644 base/platform/android/base_info_android.h
+ rename base/platform/{ios/base_global_shortcuts_ios.mm => mobile/base_global_shortcuts_mobile.cpp} (100%)
+ create mode 100644 base/platform/mobile/base_info_mobile.h
+ rename base/platform/{ios/base_last_input_ios.mm => mobile/base_last_input_mobile.cpp} (100%)
+ rename base/platform/{ios/base_layout_switch_ios.mm => mobile/base_layout_switch_mobile.cpp} (100%)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9ef015e88366a7a3164218c6eec9bff8d32e8ac6..320a6181335871be15896a4bc287081926b9c5d5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,12 +19,9 @@ nice_target_sources(lib_base ${src_loc}
+ PRIVATE
+     base/platform/ios/base_battery_saving_ios.mm
+     base/platform/ios/base_file_utilities_ios.mm
+-    base/platform/ios/base_global_shortcuts_ios.mm
+     base/platform/ios/base_haptic_ios.mm
+     base/platform/ios/base_info_ios.h
+     base/platform/ios/base_info_ios.mm
+-    base/platform/ios/base_last_input_ios.mm
+-    base/platform/ios/base_layout_switch_ios.mm
+     base/platform/ios/base_network_reachability_ios.mm
+     base/platform/ios/base_power_save_blocker_ios.mm
+     base/platform/ios/base_process_ios.mm
+@@ -42,6 +39,11 @@ PRIVATE
+     base/platform/linux/base_global_shortcuts_linux.h
+     base/platform/linux/base_haptic_linux.cpp
+     base/platform/linux/base_haptic_linux.h
++    base/platform/android/base_info_android.h
++    base/platform/mobile/base_global_shortcuts_mobile.cpp
++    base/platform/mobile/base_info_mobile.h
++    base/platform/mobile/base_last_input_mobile.cpp
++    base/platform/mobile/base_layout_switch_mobile.cpp
+     base/platform/linux/base_info_linux.cpp
+     base/platform/linux/base_info_linux.h
+     base/platform/linux/base_last_input_linux.cpp
+diff --git a/base/crash_report_writer.cpp b/base/crash_report_writer.cpp
+index f36fda49d18ed69b0e611ab259926d568e42d3df..6d48732e276237709ff29627cdd0768bb8484f0b 100644
+--- a/base/crash_report_writer.cpp
++++ b/base/crash_report_writer.cpp
+@@ -18,9 +18,9 @@
+ #include <new>
+ #include <mutex>
+ 
+-#if !defined Q_OS_IOS && (!defined Q_OS_MACOS || defined MAC_USE_BREAKPAD)
++#if !defined DESKTOP_APP_MOBILE && (!defined Q_OS_MACOS || defined MAC_USE_BREAKPAD)
+ #define USE_BREAKPAD
+-#endif // !Q_OS_IOS && (!Q_OS_MACOS || MAC_USE_BREAKPAD)
++#endif // !DESKTOP_APP_MOBILE && (!Q_OS_MACOS || MAC_USE_BREAKPAD)
+ 
+ // see https://blog.inventic.eu/2012/08/qt-and-google-breakpad/
+ #ifdef Q_OS_WIN
+@@ -49,7 +49,7 @@
+ #include <client/crashpad_client.h>
+ #endif // USE_BREAKPAD
+ 
+-#elif defined Q_OS_IOS // Q_OS_WIN || Q_OS_MACOS
++#elif defined DESKTOP_APP_MOBILE // Q_OS_WIN || Q_OS_MACOS
+ 
+ #include <fcntl.h>
+ #include <sys/stat.h>
+@@ -113,6 +113,8 @@ const char *PlatformString() {
+ 		return "MacOS";
+ 	} else if (Platform::IsIOS()) {
+ 		return "iOS";
++	} else if (Platform::IsAndroid()) {
++		return "Android";
+ 	} else if (Platform::IsLinux()) {
+ 		return "Linux";
+ 	}
+@@ -253,7 +255,7 @@ void SignalHandler(int signum, siginfo_t *info, void *ucontext) {
+ 
+ bool SetSignalHandlers = Platform::IsLinux()
+ 	|| Platform::IsMac()
+-	|| Platform::IsIOS();
++	|| Platform::IsMobile();
+ bool CrashLogged = false;
+ 
+ #ifdef USE_BREAKPAD
+@@ -435,7 +437,7 @@ void CrashReportWriter::startCatching() {
+ 			false)) { // asynchronous_start
+ 	}
+ #endif // USE_BREAKPAD
+-#elif !defined Q_OS_IOS
++#elif !defined DESKTOP_APP_MOBILE
+ 	BreakpadExceptionHandler = new google_breakpad::ExceptionHandler(
+ 		google_breakpad::MinidumpDescriptor(QFile::encodeName(_path).toStdString()),
+ 		/*FilterCallback*/ 0,
+diff --git a/base/options.cpp b/base/options.cpp
+index e7fb5d25baf54cfff7fc73eb9aec1a762f9e4f9e..ce4deb928b950d7eaee1d53965910d7c65cf2cec 100644
+--- a/base/options.cpp
++++ b/base/options.cpp
+@@ -203,7 +203,7 @@ bool BasicOption::relevant() const {
+ 	return scopeFlags & windows;
+ #elif defined Q_OS_MACOS // Q_OS_WIN
+ 	return scopeFlags & macos;
+-#elif defined Q_OS_IOS // Q_OS_WIN || Q_OS_MACOS
++#elif defined DESKTOP_APP_MOBILE // Q_OS_WIN || Q_OS_MACOS
+ 	return (scopeFlags == (windows | macos | linux));
+ #else // Q_OS_MACOS || Q_OS_WIN
+ 	return scopeFlags & linux;
+diff --git a/base/platform/android/base_info_android.h b/base/platform/android/base_info_android.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef0816dad2e91ae537dbc6a77f029beb33c7e3e9
+--- /dev/null
++++ b/base/platform/android/base_info_android.h
+@@ -0,0 +1,16 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "base/platform/mobile/base_info_mobile.h"
++
++namespace Platform {
++
++inline constexpr bool IsIOS() { return false; }
++inline constexpr bool IsAndroid() { return true; }
++
++} // namespace Platform
+diff --git a/base/platform/base_platform_info.h b/base/platform/base_platform_info.h
+index 03495a1052e73ee7a52e8a11ecfab23b68fb52e3..74af3a1f1d12e30662d109d7631dfaa4a8075904 100644
+--- a/base/platform/base_platform_info.h
++++ b/base/platform/base_platform_info.h
+@@ -62,7 +62,9 @@ enum class OutdateReason {
+ [[nodiscard]] bool IsMac26_0OrGreater();
+ [[nodiscard]] bool MetalSupported();
+ 
++[[nodiscard]] constexpr bool IsMobile();
+ [[nodiscard]] constexpr bool IsIOS();
++[[nodiscard]] constexpr bool IsAndroid();
+ 
+ [[nodiscard]] constexpr bool IsLinux();
+ [[nodiscard]] bool IsX11();
+@@ -84,6 +86,8 @@ void Finish();
+ #include "base/platform/mac/base_info_mac.h"
+ #elif defined Q_OS_IOS // Q_OS_WIN || Q_OS_MACOS
+ #include "base/platform/ios/base_info_ios.h"
+-#else // Q_OS_WIN || Q_OS_MACOS || Q_OS_IOS
++#elif defined Q_OS_ANDROID // Q_OS_WIN || Q_OS_MACOS || Q_OS_IOS
++#include "base/platform/android/base_info_android.h"
++#else // Q_OS_WIN || Q_OS_MACOS || Q_OS_IOS || Q_OS_ANDROID
+ #include "base/platform/linux/base_info_linux.h"
+-#endif // else for Q_OS_WIN || Q_OS_MACOS || Q_OS_IOS
++#endif // else for Q_OS_WIN || Q_OS_MACOS || Q_OS_IOS || Q_OS_ANDROID
+diff --git a/base/platform/ios/base_file_utilities_ios.mm b/base/platform/ios/base_file_utilities_ios.mm
+index 860c0370da1c3274b0775d534079d63b4c263a18..b9bb54641e8d5f86be9a13b2cb3df24448e0d698 100644
+--- a/base/platform/ios/base_file_utilities_ios.mm
++++ b/base/platform/ios/base_file_utilities_ios.mm
+@@ -14,80 +14,10 @@
+ #include <unistd.h>
+ 
+ namespace base::Platform {
+-namespace {
+ 
+ using namespace ::Platform;
+ 
+-[[nodiscard]] UIWindow *ActiveWindow() {
+-	UIWindow *result = nil;
+-	for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+-		if (![scene isKindOfClass:[UIWindowScene class]]) {
+-			continue;
+-		}
+-		UIWindow *window = ((UIWindowScene*)scene).keyWindow;
+-		if (!window) {
+-			continue;
+-		} else if (scene.activationState
+-			== UISceneActivationStateForegroundActive) {
+-			return window;
+-		}
+-		result = window;
+-	}
+-	return result;
+-}
+-
+-void ShareFile(NSURL *file) {
+-	UIViewController *parent = ActiveWindow().rootViewController;
+-	while (parent.presentedViewController
+-		&& !parent.presentedViewController.isBeingDismissed) {
+-		parent = parent.presentedViewController;
+-	}
+-	if (!parent) {
+-		return;
+-	}
+-	UIActivityViewController *sheet = [[[UIActivityViewController alloc]
+-		initWithActivityItems:@[ file ]
+-		applicationActivities:nil] autorelease];
+-	UIView *view = parent.view;
+-	const auto bounds = view.bounds;
+-	sheet.popoverPresentationController.sourceView = view;
+-	sheet.popoverPresentationController.sourceRect = CGRectMake(
+-		CGRectGetMidX(bounds),
+-		CGRectGetMidY(bounds),
+-		1,
+-		1);
+-	[parent presentViewController:sheet animated:YES completion:nil];
+-}
+-
+-} // namespace
+-
+ void ShowInFolder(const QString &filepath) {
+-	@autoreleasepool {
+-
+-	NSString *path = [Q2NSString(filepath) stringByStandardizingPath];
+-	NSURL *file = [NSURL fileURLWithPath:path];
+-	NSString *documents = [[NSSearchPathForDirectoriesInDomains(
+-		NSDocumentDirectory,
+-		NSUserDomainMask,
+-		YES) firstObject] stringByStandardizingPath];
+-	if (![path hasPrefix:[documents stringByAppendingString:@"/"]]) {
+-		ShareFile(file);
+-		return;
+-	}
+-	NSURLComponents *components = [[[NSURLComponents alloc] init] autorelease];
+-	components.scheme = @"shareddocuments";
+-	components.host = @"";
+-	components.path = [path stringByDeletingLastPathComponent];
+-	[[UIApplication sharedApplication]
+-		openURL:components.URL
+-		options:@{}
+-		completionHandler:^(BOOL success) {
+-			if (!success) {
+-				ShareFile(file);
+-			}
+-		}];
+-
+-	}
+ }
+ 
+ void RemoveQuarantine(const QString &path) {
+diff --git a/base/platform/ios/base_info_ios.h b/base/platform/ios/base_info_ios.h
+index 58a6fdc1205bddb63f3ae27bf76309659c2d7749..4cf67c83e34bafa2d7c6f57b99344dde446580e3 100644
+--- a/base/platform/ios/base_info_ios.h
++++ b/base/platform/ios/base_info_ios.h
+@@ -6,42 +6,11 @@
+ //
+ #pragma once
+ 
+-#include "base/platform/base_platform_info.h"
++#include "base/platform/mobile/base_info_mobile.h"
+ 
+ namespace Platform {
+ 
+-inline OutdateReason WhySystemBecomesOutdated() {
+-	return OutdateReason::IsOld;
+-}
+-
+-inline constexpr bool IsIOS() {
+-	return true;
+-}
+-
+-inline constexpr bool IsWindows() { return false; }
+-inline constexpr bool IsWindows32Bit() { return false; }
+-inline constexpr bool IsWindows64Bit() { return false; }
+-inline constexpr bool IsWindowsARM64() { return false; }
+-inline constexpr bool IsWindowsStoreBuild() { return false; }
+-inline bool IsWindows7OrGreater() { return false; }
+-inline bool IsWindows8OrGreater() { return false; }
+-inline bool IsWindows8Point1OrGreater() { return false; }
+-inline bool IsWindows10OrGreater() { return false; }
+-inline bool IsWindows11OrGreater() { return false; }
+-inline constexpr bool IsMac() { return false; }
+-inline constexpr bool IsMacStoreBuild() { return false; }
+-inline bool IsMac10_12OrGreater() { return false; }
+-inline bool IsMac10_13OrGreater() { return false; }
+-inline bool IsMac10_14OrGreater() { return false; }
+-inline bool IsMac10_15OrGreater() { return false; }
+-inline bool IsMac11_0OrGreater() { return false; }
+-inline bool IsMac26_0OrGreater() { return false; }
+-inline constexpr bool IsLinux() { return false; }
+-inline bool IsX11() { return false; }
+-inline bool IsWayland() { return false; }
+-inline bool IsXwayland() { return false; }
+-inline QString GetLibcName() { return QString(); }
+-inline QString GetLibcVersion() { return QString(); }
+-inline QString GetWindowManager() { return QString(); }
++inline constexpr bool IsIOS() { return true; }
++inline constexpr bool IsAndroid() { return false; }
+ 
+ } // namespace Platform
+diff --git a/base/platform/ios/base_system_media_controls_ios.mm b/base/platform/ios/base_system_media_controls_ios.mm
+index 85ba8b1f6d45a1ecf88540e6578f43128b21e5c7..7843fa4b0c0f9dc5530fb05b80cfdeefdca0b9be 100644
+--- a/base/platform/ios/base_system_media_controls_ios.mm
++++ b/base/platform/ios/base_system_media_controls_ios.mm
+@@ -6,7 +6,6 @@
+ //
+ #include "base/platform/base_platform_system_media_controls.h"
+ 
+-#include "base/integration.h"
+ #include "base/platform/ios/base_utilities_ios.h"
+ 
+ #include <MediaPlayer/MediaPlayer.h>
+@@ -79,7 +78,7 @@ void SystemMediaControls::Private::subscribe(
+ 		MPRemoteCommand *command,
+ 		Command request) {
+ 	subscribe(command, ^(MPRemoteCommandEvent *) {
+-		Integration::Instance().enterFromEventLoop([&] {
++		crl::on_main([=] {
+ 			commandRequests.fire_copy(request);
+ 		});
+ 		return MPRemoteCommandHandlerStatusSuccess;
+@@ -105,7 +104,7 @@ void SystemMediaControls::Private::subscribe() {
+ 		^(MPRemoteCommandEvent *event) {
+ 			const auto position = static_cast<
+ 				MPChangePlaybackPositionCommandEvent*>(event).positionTime;
+-			Integration::Instance().enterFromEventLoop([&] {
++			crl::on_main([=] {
+ 				seekRequests.fire_copy(position);
+ 			});
+ 			return MPRemoteCommandHandlerStatusSuccess;
+diff --git a/base/platform/linux/base_info_linux.h b/base/platform/linux/base_info_linux.h
+index 03c0342d1fe83cf386500fd354610d44b61ff0d8..b2f1731f9a154f8a1d0e0f570083c53c1e60c80a 100644
+--- a/base/platform/linux/base_info_linux.h
++++ b/base/platform/linux/base_info_linux.h
+@@ -37,6 +37,8 @@ inline bool IsMac10_15OrGreater() { return false; }
+ inline bool IsMac11_0OrGreater() { return false; }
+ inline bool IsMac26_0OrGreater() { return false; }
+ inline bool MetalSupported() { return false; }
++inline constexpr bool IsMobile() { return false; }
+ inline constexpr bool IsIOS() { return false; }
++inline constexpr bool IsAndroid() { return false; }
+ 
+ } // namespace Platform
+diff --git a/base/platform/mac/base_info_mac.h b/base/platform/mac/base_info_mac.h
+index 54dad2c345009a7cd4c7949e66ed5b6b9fa77848..977ace4a6b1a5fbc4aab543f9c68290d2d369756 100644
+--- a/base/platform/mac/base_info_mac.h
++++ b/base/platform/mac/base_info_mac.h
+@@ -36,7 +36,9 @@ inline bool IsWindows8OrGreater() { return false; }
+ inline bool IsWindows8Point1OrGreater() { return false; }
+ inline bool IsWindows10OrGreater() { return false; }
+ inline bool IsWindows11OrGreater() { return false; }
++inline constexpr bool IsMobile() { return false; }
+ inline constexpr bool IsIOS() { return false; }
++inline constexpr bool IsAndroid() { return false; }
+ inline constexpr bool IsLinux() { return false; }
+ inline bool IsX11() { return false; }
+ inline bool IsWayland() { return false; }
+diff --git a/base/platform/ios/base_global_shortcuts_ios.mm b/base/platform/mobile/base_global_shortcuts_mobile.cpp
+similarity index 100%
+rename from base/platform/ios/base_global_shortcuts_ios.mm
+rename to base/platform/mobile/base_global_shortcuts_mobile.cpp
+diff --git a/base/platform/mobile/base_info_mobile.h b/base/platform/mobile/base_info_mobile.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..50d6e6bddd706d3a91c6cb775699fd409fc23403
+--- /dev/null
++++ b/base/platform/mobile/base_info_mobile.h
+@@ -0,0 +1,44 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "base/platform/base_platform_info.h"
++
++namespace Platform {
++
++inline OutdateReason WhySystemBecomesOutdated() {
++	return OutdateReason::IsOld;
++}
++
++inline constexpr bool IsMobile() { return true; }
++inline constexpr bool IsWindows() { return false; }
++inline constexpr bool IsWindows32Bit() { return false; }
++inline constexpr bool IsWindows64Bit() { return false; }
++inline constexpr bool IsWindowsARM64() { return false; }
++inline constexpr bool IsWindowsStoreBuild() { return false; }
++inline bool IsWindows7OrGreater() { return false; }
++inline bool IsWindows8OrGreater() { return false; }
++inline bool IsWindows8Point1OrGreater() { return false; }
++inline bool IsWindows10OrGreater() { return false; }
++inline bool IsWindows11OrGreater() { return false; }
++inline constexpr bool IsMac() { return false; }
++inline constexpr bool IsMacStoreBuild() { return false; }
++inline bool IsMac10_12OrGreater() { return false; }
++inline bool IsMac10_13OrGreater() { return false; }
++inline bool IsMac10_14OrGreater() { return false; }
++inline bool IsMac10_15OrGreater() { return false; }
++inline bool IsMac11_0OrGreater() { return false; }
++inline bool IsMac26_0OrGreater() { return false; }
++inline constexpr bool IsLinux() { return false; }
++inline bool IsX11() { return false; }
++inline bool IsWayland() { return false; }
++inline bool IsXwayland() { return false; }
++inline QString GetLibcName() { return QString(); }
++inline QString GetLibcVersion() { return QString(); }
++inline QString GetWindowManager() { return QString(); }
++
++} // namespace Platform
+diff --git a/base/platform/ios/base_last_input_ios.mm b/base/platform/mobile/base_last_input_mobile.cpp
+similarity index 100%
+rename from base/platform/ios/base_last_input_ios.mm
+rename to base/platform/mobile/base_last_input_mobile.cpp
+diff --git a/base/platform/ios/base_layout_switch_ios.mm b/base/platform/mobile/base_layout_switch_mobile.cpp
+similarity index 100%
+rename from base/platform/ios/base_layout_switch_ios.mm
+rename to base/platform/mobile/base_layout_switch_mobile.cpp
+diff --git a/base/platform/win/base_info_win.h b/base/platform/win/base_info_win.h
+index b208ef2ed33dd810ade4e8ffc6aa181701769d0e..fef68332bd0b16c7388f57e448f5443c1806c628 100644
+--- a/base/platform/win/base_info_win.h
++++ b/base/platform/win/base_info_win.h
+@@ -59,7 +59,9 @@ inline bool IsMac10_15OrGreater() { return false; }
+ inline bool IsMac11_0OrGreater() { return false; }
+ inline bool IsMac26_0OrGreater() { return false; }
+ inline bool MetalSupported() { return false; }
++inline constexpr bool IsMobile() { return false; }
+ inline constexpr bool IsIOS() { return false; }
++inline constexpr bool IsAndroid() { return false; }
+ inline constexpr bool IsLinux() { return false; }
+ inline bool IsX11() { return false; }
+ inline bool IsWayland() { return false; }
+diff --git a/base/screen_reader_state.cpp b/base/screen_reader_state.cpp
+index f0da11c368d396f27d0453b6f336c988ead2d6b2..1867950918747d262501bf28c6125f2f483c0d2f 100644
+--- a/base/screen_reader_state.cpp
++++ b/base/screen_reader_state.cpp
+@@ -6,7 +6,7 @@
+ #include "base/platform/win/base_screen_reader_state_win.h"
+ #elif defined(Q_OS_IOS) // Q_OS_MACOS || Q_OS_WIN
+ #include "base/platform/ios/base_screen_reader_state_ios.h"
+-#else
++#elif !defined(Q_OS_ANDROID)
+ #include "base/platform/linux/base_screen_reader_state_linux.h"
+ #endif // Q_OS_MACOS || Q_OS_WIN
+ 
+@@ -21,6 +21,8 @@ ScreenReaderState *ScreenReaderState::Instance() {
+ 	static auto instance = Platform::WinScreenReaderState();
+ #elif defined(Q_OS_IOS) // Q_OS_MACOS || Q_OS_WIN
+ 	static auto instance = Platform::IosScreenReaderState();
++#elif defined(Q_OS_ANDROID)
++	static auto instance = GeneralScreenReaderState();
+ #else // Q_OS_MACOS || Q_OS_WIN
+ 	static auto instance = Platform::LinuxScreenReaderState();
+ #endif // Q_OS_MACOS || Q_OS_WIN
+diff --git a/base/single_instance.cpp b/base/single_instance.cpp
+index 00ca18ea874528dcf5d801eb91708c56263037a3..b8af9436d080825d4a473928cec75ccae459c9fa 100644
+--- a/base/single_instance.cpp
++++ b/base/single_instance.cpp
+@@ -57,9 +57,6 @@ void SingleInstance::start(
+ 		Fn<void()> primary,
+ 		Fn<void()> secondary,
+ 		Fn<void()> fail) {
+-#ifdef Q_OS_IOS
+-	primary();
+-#else // Q_OS_IOS
+ 	const auto handleError = [=](QLocalSocket::LocalSocketError error) {
+ 		clearSocket();
+ 		QObject::connect(
+@@ -83,7 +80,6 @@ void SingleInstance::start(
+ 	_lockFile.setFileName(path + "_single_instance.tmp");
+ 	_name = NameForPath(uniqueApplicationName, path);
+ 	_socket.connectToServer(_name);
+-#endif // Q_OS_IOS
+ }
+ 
+ SingleInstance::~SingleInstance() {
+diff --git a/base/unixtime.cpp b/base/unixtime.cpp
+index 9b8601e9fa96e12cf748d80c392191da8115cd5f..44e495e855bc451f112c4ee9fcfadf1c70423d13 100644
+--- a/base/unixtime.cpp
++++ b/base/unixtime.cpp
+@@ -78,7 +78,11 @@ MsgIdManager GlobalMsgIdManager;
+ 	return mach_continuous_time();
+ #else // Q_OS_MACOS || Q_OS_WIN
+ 	timespec ts;
++#ifdef Q_OS_ANDROID
++	clock_gettime(CLOCK_BOOTTIME, &ts);
++#else // Q_OS_ANDROID
+ 	clock_gettime(CLOCK_MONOTONIC, &ts);
++#endif // Q_OS_ANDROID
+ 	return 1000000000 * uint64(ts.tv_sec) + uint64(ts.tv_nsec);
+ #endif // Q_OS_MACOS || Q_OS_WIN
+ }

@@ -1,0 +1,762 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 14:50:20 +0300
+Subject: [PATCH] feat: support calls on iphone
+
+---
+ CMakeLists.txt                                |  20 +--
+ .../platform/ios/webrtc_environment_ios.cpp   |  57 ---------
+ webrtc/platform/ios/webrtc_no_calls_ios.cpp   | 120 ------------------
+ webrtc/platform/ios/webrtc_phone_ios.mm       |  61 +++++++++
+ .../mobile/webrtc_environment_mobile.cpp      |  70 ++++++++++
+ .../webrtc_environment_mobile.h}              |   2 +-
+ webrtc/platform/webrtc_platform_call_audio.h  |  25 ++++
+ webrtc/platform/webrtc_platform_phone.h       |  16 +++
+ webrtc/webrtc_audio_output.cpp                |  73 ++++++++---
+ webrtc/webrtc_create_adm.cpp                  |  31 ++++-
+ webrtc/webrtc_create_adm.h                    |   6 +-
+ webrtc/webrtc_environment.cpp                 |  18 +--
+ webrtc/webrtc_system_audio_capture.cpp        |   5 +
+ 13 files changed, 284 insertions(+), 220 deletions(-)
+ delete mode 100644 webrtc/platform/ios/webrtc_environment_ios.cpp
+ delete mode 100644 webrtc/platform/ios/webrtc_no_calls_ios.cpp
+ create mode 100644 webrtc/platform/ios/webrtc_phone_ios.mm
+ create mode 100644 webrtc/platform/mobile/webrtc_environment_mobile.cpp
+ rename webrtc/platform/{ios/webrtc_environment_ios.h => mobile/webrtc_environment_mobile.h} (94%)
+ create mode 100644 webrtc/platform/webrtc_platform_call_audio.h
+ create mode 100644 webrtc/platform/webrtc_platform_phone.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 29acc762175e844129db8240bf780c84cd30daaf..08a2416eef52e58eac81099554d3593f7145054f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -36,9 +36,7 @@ PRIVATE
+     webrtc/details/webrtc_openal_adm.cpp
+     webrtc/details/webrtc_openal_adm.h
+ 
+-    webrtc/platform/ios/webrtc_environment_ios.cpp
+-    webrtc/platform/ios/webrtc_environment_ios.h
+-    webrtc/platform/ios/webrtc_no_calls_ios.cpp
++    webrtc/platform/ios/webrtc_phone_ios.mm
+     webrtc/platform/linux/webrtc_environment_linux.cpp
+     webrtc/platform/linux/webrtc_environment_linux.h
+     webrtc/platform/linux/webrtc_loopback_adm_linux.cpp
+@@ -53,24 +51,24 @@ PRIVATE
+     webrtc/platform/mac/webrtc_loopback_adm_mac.mm
+     webrtc/platform/mac/webrtc_system_audio_capture_mac.h
+     webrtc/platform/mac/webrtc_system_audio_capture_mac.mm
++    webrtc/platform/mobile/webrtc_environment_mobile.cpp
++    webrtc/platform/mobile/webrtc_environment_mobile.h
+     webrtc/platform/win/webrtc_environment_win.cpp
+     webrtc/platform/win/webrtc_environment_win.h
+     webrtc/platform/win/webrtc_loopback_adm_win.cpp
+     webrtc/platform/win/webrtc_loopback_adm_win.h
++    webrtc/platform/webrtc_platform_call_audio.h
+     webrtc/platform/webrtc_platform_environment.h
++    webrtc/platform/webrtc_platform_phone.h
+ 
+     webrtc/webrtc_pch.h
+ )
+ 
+-if (DESKTOP_APP_IOS)
++if (DESKTOP_APP_MOBILE)
+     remove_target_sources(lib_webrtc ${src_loc}
+-        webrtc/webrtc_audio_input_tester.cpp
+-        webrtc/webrtc_audio_output.cpp
+-        webrtc/webrtc_create_adm.cpp
+-        webrtc/webrtc_video_track.cpp
++        webrtc/details/webrtc_openal_adm.cpp
+         webrtc/details/webrtc_environment_openal.cpp
+         webrtc/details/webrtc_environment_video_capture.cpp
+-        webrtc/details/webrtc_openal_adm.cpp
+     )
+ elseif (WIN32)
+     target_compile_definitions(lib_webrtc
+@@ -104,7 +102,9 @@ PRIVATE
+     desktop-app::external_webrtc
+ )
+ 
+-if (APPLE AND NOT DESKTOP_APP_IOS)
++if (DESKTOP_APP_IOS)
++    target_link_frameworks(lib_webrtc PUBLIC AVFoundation ReplayKit)
++elseif (APPLE)
+     target_link_libraries(lib_webrtc
+     PRIVATE
+         "-weak_framework ScreenCaptureKit"
+diff --git a/webrtc/platform/ios/webrtc_environment_ios.cpp b/webrtc/platform/ios/webrtc_environment_ios.cpp
+deleted file mode 100644
+index 5e3d4cb09a0e5caaa1107cb9dbca2cedaba7ff9e..0000000000000000000000000000000000000000
+--- a/webrtc/platform/ios/webrtc_environment_ios.cpp
++++ /dev/null
+@@ -1,57 +0,0 @@
+-// This file is part of Desktop App Toolkit,
+-// a set of libraries for developing nice desktop applications.
+-//
+-// For license and copyright information please follow this link:
+-// https://github.com/desktop-app/legal/blob/master/LEGAL
+-//
+-#include "webrtc/platform/ios/webrtc_environment_ios.h"
+-
+-namespace Webrtc::Platform {
+-
+-QString EnvironmentIos::defaultId(DeviceType type) {
+-	return DefaultId(type);
+-}
+-
+-QString EnvironmentIos::DefaultId(DeviceType type) {
+-	return (type == DeviceType::Camera) ? QString() : kDefaultDeviceId;
+-}
+-
+-DeviceInfo EnvironmentIos::device(DeviceType type, const QString &id) {
+-	if (type == DeviceType::Camera || id != kDefaultDeviceId) {
+-		return {};
+-	}
+-	return { .id = id, .name = u"Default"_q, .type = type };
+-}
+-
+-std::vector<DeviceInfo> EnvironmentIos::devices(DeviceType type) {
+-	auto result = std::vector<DeviceInfo>();
+-	if (auto info = device(type, DefaultId(type))) {
+-		result.push_back(std::move(info));
+-	}
+-	return result;
+-}
+-
+-bool EnvironmentIos::refreshFullListOnChange(DeviceType type) {
+-	return false;
+-}
+-
+-bool EnvironmentIos::desktopCaptureAllowed() const {
+-	return false;
+-}
+-
+-std::optional<QString> EnvironmentIos::uniqueDesktopCaptureSource() const {
+-	return {};
+-}
+-
+-void EnvironmentIos::defaultIdRequested(DeviceType type) {
+-}
+-
+-void EnvironmentIos::devicesRequested(DeviceType type) {
+-}
+-
+-std::unique_ptr<Environment> CreateEnvironment(
+-		not_null<EnvironmentDelegate*> delegate) {
+-	return std::make_unique<EnvironmentIos>();
+-}
+-
+-} // namespace Webrtc::Platform
+diff --git a/webrtc/platform/ios/webrtc_no_calls_ios.cpp b/webrtc/platform/ios/webrtc_no_calls_ios.cpp
+deleted file mode 100644
+index c3f3715779568a9b6e64373e9f64c2ddf8c29112..0000000000000000000000000000000000000000
+--- a/webrtc/platform/ios/webrtc_no_calls_ios.cpp
++++ /dev/null
+@@ -1,120 +0,0 @@
+-// This file is part of Desktop App Toolkit,
+-// a set of libraries for developing nice desktop applications.
+-//
+-// For license and copyright information please follow this link:
+-// https://github.com/desktop-app/legal/blob/master/LEGAL
+-//
+-#include "webrtc/webrtc_audio_input_tester.h"
+-#include "webrtc/webrtc_audio_output.h"
+-#include "webrtc/webrtc_create_adm.h"
+-#include "webrtc/webrtc_video_track.h"
+-
+-namespace webrtc {
+-
+-class VideoFrame {
+-};
+-
+-template <typename VideoFrameT>
+-class VideoSinkInterface {
+-public:
+-	virtual ~VideoSinkInterface() = default;
+-
+-};
+-
+-} // namespace webrtc
+-
+-namespace Webrtc {
+-
+-class AudioInputTester::Impl {
+-};
+-
+-AudioInputTester::AudioInputTester(rpl::producer<DeviceResolvedId> deviceId) {
+-}
+-
+-AudioInputTester::~AudioInputTester() = default;
+-
+-float AudioInputTester::getAndResetLevel() {
+-	return 0.f;
+-}
+-
+-class AudioOutput::Impl {
+-};
+-
+-AudioOutput::AudioOutput(
+-	rpl::producer<DeviceResolvedId> deviceId,
+-	Pull pull) {
+-}
+-
+-AudioOutput::~AudioOutput() = default;
+-
+-auto AudioDeviceModuleCreator(
+-	Fn<void(Fn<void(DeviceResolvedId)>)> saveSetDeviceIdCallback)
+--> std::function<AudioDeviceModulePtr(webrtc::TaskQueueFactory*)> {
+-	return {};
+-}
+-
+-auto LoopbackAudioDeviceModuleCreator()
+--> std::function<AudioDeviceModulePtr(webrtc::TaskQueueFactory*)> {
+-	return {};
+-}
+-
+-bool LoopbackAudioCaptureSupported() {
+-	return false;
+-}
+-
+-class VideoTrack::Sink final : public SinkInterface {
+-};
+-
+-VideoTrack::VideoTrack(VideoState state, bool requireARGB32)
+-: _sink(std::make_shared<Sink>())
+-, _state(state) {
+-}
+-
+-VideoTrack::~VideoTrack() = default;
+-
+-void VideoTrack::markFrameShown() {
+-}
+-
+-QImage VideoTrack::frame(const FrameRequest &request) {
+-	return {};
+-}
+-
+-FrameWithInfo VideoTrack::frameWithInfo(bool requireARGB32) const {
+-	return {};
+-}
+-
+-QSize VideoTrack::frameSize() const {
+-	return {};
+-}
+-
+-rpl::producer<> VideoTrack::renderNextFrame() const {
+-	return _state.changes() | rpl::to_empty;
+-}
+-
+-std::shared_ptr<SinkInterface> VideoTrack::sink() {
+-	return _sink;
+-}
+-
+-VideoState VideoTrack::state() const {
+-	return _state.current();
+-}
+-
+-rpl::producer<VideoState> VideoTrack::stateValue() const {
+-	return _state.value();
+-}
+-
+-rpl::producer<VideoState> VideoTrack::stateChanges() const {
+-	return _state.changes();
+-}
+-
+-void VideoTrack::setState(VideoState state) {
+-	_state = state;
+-}
+-
+-void PushFrame(
+-	const std::shared_ptr<SinkInterface> &sink,
+-	not_null<const AVFrame*> frame,
+-	int rotation) {
+-}
+-
+-} // namespace Webrtc
+diff --git a/webrtc/platform/ios/webrtc_phone_ios.mm b/webrtc/platform/ios/webrtc_phone_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..2af1a7a900ce92ed15207a5c32bc6b06d7a8845d
+--- /dev/null
++++ b/webrtc/platform/ios/webrtc_phone_ios.mm
+@@ -0,0 +1,61 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "webrtc/platform/webrtc_platform_phone.h"
++
++#include "webrtc/platform/webrtc_platform_call_audio.h"
++
++#include <AVFoundation/AVFoundation.h>
++#include <ReplayKit/ReplayKit.h>
++#include <TargetConditionals.h>
++
++namespace Webrtc::Platform {
++
++std::vector<DeviceInfo> PhoneCameras() {
++	auto result = std::vector<DeviceInfo>();
++	const auto add = [&](
++			AVCaptureDevicePosition position,
++			const char *id,
++			const QString &name) {
++#if TARGET_OS_SIMULATOR
++		result.push_back({
++			.id = QString::fromLatin1(id),
++			.name = name,
++			.type = DeviceType::Camera,
++		});
++#else // TARGET_OS_SIMULATOR
++		AVCaptureDevice *device = [AVCaptureDevice
++			defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
++			mediaType:AVMediaTypeVideo
++			position:position];
++		if (device) {
++			result.push_back({
++				.id = QString::fromLatin1(id),
++				.name = QString::fromNSString([device localizedName]),
++				.type = DeviceType::Camera,
++			});
++		}
++#endif // TARGET_OS_SIMULATOR
++	};
++	@autoreleasepool {
++		add(AVCaptureDevicePositionFront, kPhoneFrontCameraId, u"Front Camera"_q);
++		add(AVCaptureDevicePositionBack, kPhoneBackCameraId, u"Back Camera"_q);
++	}
++	return result;
++}
++
++bool PhoneScreenCaptureSupported() {
++#if TARGET_OS_SIMULATOR
++	static auto checked = false;
++	if (qgetenv("TELE_SIMULATOR_SCREEN") == "once") {
++		return !std::exchange(checked, true);
++	}
++	return true;
++#endif // TARGET_OS_SIMULATOR
++	return [[RPScreenRecorder sharedRecorder] isAvailable];
++}
++
++} // namespace Webrtc::Platform
+diff --git a/webrtc/platform/mobile/webrtc_environment_mobile.cpp b/webrtc/platform/mobile/webrtc_environment_mobile.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..31689279a1ad411b909db4136f76e76274208668
+--- /dev/null
++++ b/webrtc/platform/mobile/webrtc_environment_mobile.cpp
+@@ -0,0 +1,70 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "webrtc/platform/mobile/webrtc_environment_mobile.h"
++
++#include "webrtc/platform/webrtc_platform_call_audio.h"
++#include "webrtc/platform/webrtc_platform_phone.h"
++
++namespace Webrtc::Platform {
++namespace {
++
++[[nodiscard]] const std::vector<DeviceInfo> &Cameras() {
++	static const auto result = PhoneCameras();
++	return result;
++}
++
++} // namespace
++
++QString EnvironmentMobile::defaultId(DeviceType type) {
++	return DefaultId(type);
++}
++
++QString EnvironmentMobile::DefaultId(DeviceType type) {
++	if (type != DeviceType::Camera) {
++		return kDefaultDeviceId;
++	}
++	const auto &cameras = Cameras();
++	return cameras.empty() ? QString() : cameras.front().id;
++}
++
++DeviceInfo EnvironmentMobile::device(DeviceType type, const QString &id) {
++	const auto list = devices(type);
++	const auto i = ranges::find(list, id, &DeviceInfo::id);
++	return (i != end(list)) ? *i : DeviceInfo();
++}
++
++std::vector<DeviceInfo> EnvironmentMobile::devices(DeviceType type) {
++	if (type == DeviceType::Camera) {
++		return Cameras();
++	}
++	return { { .id = kDefaultDeviceId, .name = u"Default"_q, .type = type } };
++}
++
++bool EnvironmentMobile::refreshFullListOnChange(DeviceType type) {
++	return false;
++}
++
++bool EnvironmentMobile::desktopCaptureAllowed() const {
++	return PhoneScreenCaptureSupported();
++}
++
++std::optional<QString> EnvironmentMobile::uniqueDesktopCaptureSource() const {
++	return QString::fromLatin1(kPhoneScreenId);
++}
++
++void EnvironmentMobile::defaultIdRequested(DeviceType type) {
++}
++
++void EnvironmentMobile::devicesRequested(DeviceType type) {
++}
++
++std::unique_ptr<Environment> CreateEnvironment(
++		not_null<EnvironmentDelegate*> delegate) {
++	return std::make_unique<EnvironmentMobile>();
++}
++
++} // namespace Webrtc::Platform
+diff --git a/webrtc/platform/ios/webrtc_environment_ios.h b/webrtc/platform/mobile/webrtc_environment_mobile.h
+similarity index 94%
+rename from webrtc/platform/ios/webrtc_environment_ios.h
+rename to webrtc/platform/mobile/webrtc_environment_mobile.h
+index 6dcabcd916a7f12e2eac4fb51c98b940b5860658..ab0f88e9daa7ff0e58bd039207d591bb694afba5 100644
+--- a/webrtc/platform/ios/webrtc_environment_ios.h
++++ b/webrtc/platform/mobile/webrtc_environment_mobile.h
+@@ -10,7 +10,7 @@
+ 
+ namespace Webrtc::Platform {
+ 
+-class EnvironmentIos final : public Environment {
++class EnvironmentMobile final : public Environment {
+ public:
+ 	QString defaultId(DeviceType type) override;
+ 	DeviceInfo device(DeviceType type, const QString &id) override;
+diff --git a/webrtc/platform/webrtc_platform_call_audio.h b/webrtc/platform/webrtc_platform_call_audio.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c547e0aa778761d1b8f2e9c9f3bc462a291e55c8
+--- /dev/null
++++ b/webrtc/platform/webrtc_platform_call_audio.h
+@@ -0,0 +1,25 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++namespace webrtc {
++class AudioDeviceModule;
++template <class T>
++class scoped_refptr;
++} // namespace webrtc
++
++namespace Webrtc::Platform {
++
++inline constexpr auto kPhoneScreenId = "phone_screen";
++inline constexpr auto kPhoneFrontCameraId = "front";
++inline constexpr auto kPhoneBackCameraId = "back";
++
++[[nodiscard]] auto CreateCallAudioDeviceModule(bool recording)
++	-> webrtc::scoped_refptr<webrtc::AudioDeviceModule>;
++void SetCallAudioReady(bool ready);
++
++} // namespace Webrtc::Platform
+diff --git a/webrtc/platform/webrtc_platform_phone.h b/webrtc/platform/webrtc_platform_phone.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8371fb42f963a67af0c26e5d300227ac64775b8
+--- /dev/null
++++ b/webrtc/platform/webrtc_platform_phone.h
+@@ -0,0 +1,16 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "webrtc/webrtc_device_common.h"
++
++namespace Webrtc::Platform {
++
++[[nodiscard]] std::vector<DeviceInfo> PhoneCameras();
++[[nodiscard]] bool PhoneScreenCaptureSupported();
++
++} // namespace Webrtc::Platform
+diff --git a/webrtc/webrtc_audio_output.cpp b/webrtc/webrtc_audio_output.cpp
+index 8fe77d48b88a6a17d188081be0088ad7e769d44b..7e8660911d2b84dfc5bb6366d3fc64f373e936bc 100644
+--- a/webrtc/webrtc_audio_output.cpp
++++ b/webrtc/webrtc_audio_output.cpp
+@@ -11,17 +11,24 @@
+ #include <api/task_queue/default_task_queue_factory.h>
+ #include <modules/audio_device/include/audio_device_defines.h>
+ #include <modules/audio_device/include/audio_device.h>
++#ifdef DESKTOP_APP_MOBILE
++#include <rtc_base/thread.h>
++#endif // DESKTOP_APP_MOBILE
+ 
+ namespace Webrtc {
+ 
+ class AudioOutput::Impl final : public webrtc::AudioTransport {
+ public:
+ 	explicit Impl(Pull pull);
++	~Impl();
+ 
+ 	void setDeviceId(const DeviceResolvedId &deviceId);
+ 	void stop();
+ 
+ private:
++	template <typename Callback>
++	void invoke(Callback &&callback);
++
+ 	int32_t NeedMorePlayData(
+ 		size_t nSamples,
+ 		size_t nBytesPerSample,
+@@ -41,6 +48,9 @@ private:
+ 		int64_t *ntp_time_ms) override;
+ 
+ 	Pull _pull;
++#ifdef DESKTOP_APP_MOBILE
++	const std::unique_ptr<webrtc::Thread> _thread;
++#endif // DESKTOP_APP_MOBILE
+ 	std::unique_ptr<webrtc::TaskQueueFactory> _taskQueueFactory;
+ 	AudioDeviceModulePtr _adm;
+ 	Fn<void(DeviceResolvedId)> _setDeviceIdCallback;
+@@ -49,37 +59,64 @@ private:
+ 
+ AudioOutput::Impl::Impl(Pull pull)
+ : _pull(std::move(pull))
++#ifdef DESKTOP_APP_MOBILE
++, _thread(webrtc::Thread::Create())
++#endif // DESKTOP_APP_MOBILE
+ , _taskQueueFactory(webrtc::CreateDefaultTaskQueueFactory()) {
+-	_adm = CreateAudioDeviceModule(
+-		_taskQueueFactory.get(),
+-		[=](Fn<void(DeviceResolvedId)> setDeviceIdCallback) {
+-			_setDeviceIdCallback = std::move(setDeviceIdCallback);
+-		});
+-	if (_adm) {
+-		_adm->RegisterAudioCallback(this);
+-	}
++#ifdef DESKTOP_APP_MOBILE
++	_thread->SetName("AudioOutput", nullptr);
++	_thread->Start();
++#endif // DESKTOP_APP_MOBILE
++	invoke([&] {
++		_adm = CreateAudioDeviceModule(
++			_taskQueueFactory.get(),
++			[=](Fn<void(DeviceResolvedId)> setDeviceIdCallback) {
++				_setDeviceIdCallback = std::move(setDeviceIdCallback);
++			},
++			false);
++		if (_adm) {
++			_adm->RegisterAudioCallback(this);
++		}
++	});
++}
++
++AudioOutput::Impl::~Impl() {
++	stop();
++}
++
++template <typename Callback>
++void AudioOutput::Impl::invoke(Callback &&callback) {
++#ifdef DESKTOP_APP_MOBILE
++	_thread->BlockingCall(std::forward<Callback>(callback));
++#else // DESKTOP_APP_MOBILE
++	callback();
++#endif // DESKTOP_APP_MOBILE
+ }
+ 
+ void AudioOutput::Impl::setDeviceId(const DeviceResolvedId &deviceId) {
+ 	if (!_adm) {
+ 		return;
+ 	}
+-	_setDeviceIdCallback(deviceId);
+-	if (_adm->Playing()) {
+-		_adm->SetPlayoutDevice(0);
+-	} else if (_adm->InitPlayout() == 0) {
+-		_adm->StartPlayout();
+-	}
++	invoke([&] {
++		_setDeviceIdCallback(deviceId);
++		if (_adm->Playing()) {
++			_adm->SetPlayoutDevice(0);
++		} else if (_adm->InitPlayout() == 0) {
++			_adm->StartPlayout();
++		}
++	});
+ }
+ 
+ void AudioOutput::Impl::stop() {
+ 	if (!_adm) {
+ 		return;
+ 	}
+-	_adm->StopPlayout();
+-	_adm->RegisterAudioCallback(nullptr);
+-	_adm->Terminate();
+-	_adm = nullptr;
++	invoke([&] {
++		_adm->StopPlayout();
++		_adm->RegisterAudioCallback(nullptr);
++		_adm->Terminate();
++		_adm = nullptr;
++	});
+ }
+ 
+ int32_t AudioOutput::Impl::NeedMorePlayData(
+diff --git a/webrtc/webrtc_create_adm.cpp b/webrtc/webrtc_create_adm.cpp
+index 31c0987360c369577d5c2f617e10ba01e924e7a5..37357c9f924326689bc05676ccfa5651879555cc 100644
+--- a/webrtc/webrtc_create_adm.cpp
++++ b/webrtc/webrtc_create_adm.cpp
+@@ -6,11 +6,21 @@
+ //
+ #include "webrtc/webrtc_create_adm.h"
+ 
++#ifdef DESKTOP_APP_MOBILE
++#include "webrtc/webrtc_device_common.h"
++#include "webrtc/platform/webrtc_platform_call_audio.h"
++#else // DESKTOP_APP_MOBILE
+ #include "webrtc/details/webrtc_openal_adm.h"
++#endif // DESKTOP_APP_MOBILE
+ 
+ #include <api/make_ref_counted.h>
+ #include <modules/audio_device/include/audio_device_factory.h>
+ 
++#ifdef DESKTOP_APP_MOBILE
++#undef WEBRTC_LINUX
++#undef WEBRTC_MAC
++#endif // DESKTOP_APP_MOBILE
++
+ #ifdef WEBRTC_WIN
+ #include "webrtc/platform/win/webrtc_loopback_adm_win.h"
+ #elif defined WEBRTC_LINUX // WEBRTC_WIN
+@@ -23,7 +33,13 @@ namespace Webrtc {
+ 
+ AudioDeviceModulePtr CreateAudioDeviceModule(
+ 		webrtc::TaskQueueFactory *factory,
+-		Fn<void(Fn<void(DeviceResolvedId)>)> saveSetDeviceIdCallback) {
++		Fn<void(Fn<void(DeviceResolvedId)>)> saveSetDeviceIdCallback,
++		bool recording) {
++#ifdef DESKTOP_APP_MOBILE
++	saveSetDeviceIdCallback([](DeviceResolvedId) {});
++	auto result = Platform::CreateCallAudioDeviceModule(recording);
++	return (result && result->Init() == 0) ? result : nullptr;
++#else // DESKTOP_APP_MOBILE
+ 	auto result = webrtc::make_ref_counted<details::AudioDeviceOpenAL>(
+ 		factory);
+ 	if (!result || result->Init() != 0) {
+@@ -31,13 +47,18 @@ AudioDeviceModulePtr CreateAudioDeviceModule(
+ 	}
+ 	saveSetDeviceIdCallback(result->setDeviceIdCallback());
+ 	return result;
++#endif // DESKTOP_APP_MOBILE
+ }
+ 
+ auto AudioDeviceModuleCreator(
+-	Fn<void(Fn<void(DeviceResolvedId)>)> saveSetDeviceIdCallback)
++	Fn<void(Fn<void(DeviceResolvedId)>)> saveSetDeviceIdCallback,
++	bool recording)
+ -> std::function<AudioDeviceModulePtr(webrtc::TaskQueueFactory*)> {
+ 	return [=](webrtc::TaskQueueFactory *factory) {
+-		return CreateAudioDeviceModule(factory, saveSetDeviceIdCallback);
++		return CreateAudioDeviceModule(
++			factory,
++			saveSetDeviceIdCallback,
++			recording);
+ 	};
+ }
+ 
+@@ -67,7 +88,11 @@ AudioDeviceModulePtr CreateLoopbackAudioDeviceModule(
+ 
+ auto LoopbackAudioDeviceModuleCreator()
+ -> std::function<AudioDeviceModulePtr(webrtc::TaskQueueFactory*)> {
++#ifdef DESKTOP_APP_MOBILE
++	return nullptr;
++#else // DESKTOP_APP_MOBILE
+ 	return CreateLoopbackAudioDeviceModule;
++#endif // DESKTOP_APP_MOBILE
+ }
+ 
+ bool LoopbackAudioCaptureSupported() {
+diff --git a/webrtc/webrtc_create_adm.h b/webrtc/webrtc_create_adm.h
+index 0c7035f3736be10ccf9139b62bc0d15362189d94..a899f264e25ae76d527f70c5d37e293c956ea8bd 100644
+--- a/webrtc/webrtc_create_adm.h
++++ b/webrtc/webrtc_create_adm.h
+@@ -22,10 +22,12 @@ struct DeviceResolvedId;
+ using AudioDeviceModulePtr = webrtc::scoped_refptr<webrtc::AudioDeviceModule>;
+ AudioDeviceModulePtr CreateAudioDeviceModule(
+ 	webrtc::TaskQueueFactory* factory,
+-	Fn<void(Fn<void(DeviceResolvedId)>)> saveSetDeviceIdCallback);
++	Fn<void(Fn<void(DeviceResolvedId)>)> saveSetDeviceIdCallback,
++	bool recording = true);
+ 
+ auto AudioDeviceModuleCreator(
+-	Fn<void(Fn<void(DeviceResolvedId)>)> saveSetDeviceIdCallback)
++	Fn<void(Fn<void(DeviceResolvedId)>)> saveSetDeviceIdCallback,
++	bool recording = true)
+ -> std::function<AudioDeviceModulePtr(webrtc::TaskQueueFactory*)>;
+ 
+ AudioDeviceModulePtr CreateLoopbackAudioDeviceModule(
+diff --git a/webrtc/webrtc_environment.cpp b/webrtc/webrtc_environment.cpp
+index 1af034c710fa4b4bdbd087b71252d636d078151e..c4da255718c4680745e4833fc324ea97b83e08d1 100644
+--- a/webrtc/webrtc_environment.cpp
++++ b/webrtc/webrtc_environment.cpp
+@@ -11,11 +11,11 @@
+ #include "webrtc/details/webrtc_environment_openal.h"
+ #include "webrtc/details/webrtc_environment_video_capture.h"
+ 
+-#ifdef WEBRTC_MAC
++#ifdef DESKTOP_APP_MOBILE
++#include "webrtc/platform/mobile/webrtc_environment_mobile.h"
++#elif defined WEBRTC_MAC // DESKTOP_APP_MOBILE
+ #include "webrtc/platform/mac/webrtc_environment_mac.h"
+-#elif defined Q_OS_IOS // WEBRTC_MAC
+-#include "webrtc/platform/ios/webrtc_environment_ios.h"
+-#endif // WEBRTC_MAC || Q_OS_IOS
++#endif // DESKTOP_APP_MOBILE || WEBRTC_MAC
+ 
+ #include <crl/crl_async.h>
+ 
+@@ -189,11 +189,11 @@ void Environment::refreshRecordAvailability() {
+ 	const auto weak = base::make_weak(strong);
+ 	crl::async([weak] {
+ 		const auto type = DeviceType::Capture;
+-#ifdef Q_OS_IOS
+-		const auto audio = Platform::EnvironmentIos::DefaultId(type);
++#ifdef DESKTOP_APP_MOBILE
++		const auto audio = Platform::EnvironmentMobile::DefaultId(type);
+ 		const auto vtype = DeviceType::Camera;
+-		const auto video = Platform::EnvironmentIos::DefaultId(vtype);
+-#else // Q_OS_IOS
++		const auto video = Platform::EnvironmentMobile::DefaultId(vtype);
++#else // DESKTOP_APP_MOBILE
+ 		const auto audio = details::EnvironmentOpenAL::DefaultId(type);
+ #ifdef WEBRTC_MAC
+ 		const auto vtype = DeviceType::Camera;
+@@ -201,7 +201,7 @@ void Environment::refreshRecordAvailability() {
+ #else // WEBRTC_MAC
+ 		const auto video = details::EnvironmentVideoCapture::DefaultId();
+ #endif // WEBRTC_MAC
+-#endif // Q_OS_IOS
++#endif // DESKTOP_APP_MOBILE
+ 		const auto availability = audio.isEmpty()
+ 			? RecordAvailability::None
+ 			: video.isEmpty()
+diff --git a/webrtc/webrtc_system_audio_capture.cpp b/webrtc/webrtc_system_audio_capture.cpp
+index b7b8c80b373b4927d657e33796b46452528a4945..75ec1a4d5ec4d66d8d65f882c11eb79db484de29 100644
+--- a/webrtc/webrtc_system_audio_capture.cpp
++++ b/webrtc/webrtc_system_audio_capture.cpp
+@@ -6,6 +6,11 @@
+ //
+ #include "webrtc/webrtc_system_audio_capture.h"
+ 
++#ifdef DESKTOP_APP_MOBILE
++#undef WEBRTC_LINUX
++#undef WEBRTC_MAC
++#endif // DESKTOP_APP_MOBILE
++
+ #ifdef WEBRTC_LINUX
+ #include "webrtc/platform/linux/webrtc_system_audio_capture_linux.h"
+ #elif defined WEBRTC_MAC // WEBRTC_LINUX

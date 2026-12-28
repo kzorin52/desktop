@@ -1,0 +1,1745 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 14:50:20 +0300
+Subject: [PATCH] feat: add phone gestures, text fields and panels
+
+---
+ CMakeLists.txt                                | 19 +++--
+ ui/accessible/ui_accessible_item.cpp          |  3 +-
+ ui/delayed_activation.cpp                     | 12 +--
+ ui/effects/spoiler_mess.cpp                   | 10 +--
+ ui/emoji_config.cpp                           | 18 ++--
+ ui/gl/gl_detection.cpp                        |  6 +-
+ ui/integration.cpp                            |  4 +
+ ui/integration.h                              |  1 +
+ ui/layers/box_layer_widget.cpp                | 23 ++++-
+ ui/layers/layer_widget.cpp                    | 56 ++++++++++++-
+ ui/platform/ios/ui_utility_ios.mm             |  8 +-
+ ui/platform/ios/ui_window_insets_ios.mm       | 40 ++-------
+ .../ui_text_input_mobile.cpp}                 | 13 +--
+ .../ui_text_input_mobile.h}                   |  0
+ .../ui_utility_mobile.h}                      |  5 ++
+ .../mobile/ui_window_insets_mobile.cpp        | 81 ++++++++++++++++++
+ .../ui_window_mobile.cpp}                     |  2 +-
+ .../ui_window_mobile.h}                       |  0
+ .../ui_window_title_mobile.cpp}               |  2 +-
+ .../ui_window_title_mobile.h}                 |  0
+ ui/platform/ui_platform_utility.h             |  8 +-
+ ...sets_ios.h => ui_platform_window_insets.h} |  5 ++
+ ui/style/style_core_scale.cpp                 |  2 +-
+ ui/ui_phone_mode.cpp                          |  7 +-
+ ui/ui_touch_input.cpp                         | 66 +++++++++++++--
+ ui/ui_touch_input.h                           | 26 +++++-
+ ui/widgets/elastic_scroll.cpp                 | 61 +++++++++++---
+ ui/widgets/elastic_scroll.h                   |  1 +
+ ui/widgets/fields/input_field.cpp             | 36 ++++++--
+ ui/widgets/fields/input_field.h               |  4 +-
+ ui/widgets/fields/masked_input_field.cpp      | 26 ++++--
+ ui/widgets/fields/masked_input_field.h        |  1 +
+ ui/widgets/fields/phone_field_menu.cpp        | 84 +++++++++++++++++++
+ ui/widgets/fields/phone_field_menu.h          | 24 ++++++
+ ui/widgets/scroll_area.cpp                    |  2 +
+ ui/widgets/separate_panel.cpp                 | 74 ++++++++++++----
+ ui/widgets/separate_panel.h                   |  4 +
+ 37 files changed, 590 insertions(+), 144 deletions(-)
+ rename ui/platform/{ios/ui_text_input_ios.mm => mobile/ui_text_input_mobile.cpp} (92%)
+ rename ui/platform/{ios/ui_text_input_ios.h => mobile/ui_text_input_mobile.h} (100%)
+ rename ui/platform/{ios/ui_utility_ios.h => mobile/ui_utility_mobile.h} (92%)
+ create mode 100644 ui/platform/mobile/ui_window_insets_mobile.cpp
+ rename ui/platform/{ios/ui_window_ios.mm => mobile/ui_window_mobile.cpp} (97%)
+ rename ui/platform/{ios/ui_window_ios.h => mobile/ui_window_mobile.h} (100%)
+ rename ui/platform/{ios/ui_window_title_ios.mm => mobile/ui_window_title_mobile.cpp} (89%)
+ rename ui/platform/{ios/ui_window_title_ios.h => mobile/ui_window_title_mobile.h} (100%)
+ rename ui/platform/{ios/ui_window_insets_ios.h => ui_platform_window_insets.h} (83%)
+ create mode 100644 ui/widgets/fields/phone_field_menu.cpp
+ create mode 100644 ui/widgets/fields/phone_field_menu.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 922b3c1aae125bd05b9b85de23c9fc30fc3c97ca..62a916e8c73d11ced59aeb712832f295708fefb8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -141,16 +141,16 @@ PRIVATE
+     ui/platform/mac/ui_window_title_mac.mm
+     ui/platform/mac/ui_utility_mac.h
+     ui/platform/mac/ui_utility_mac.mm
+-    ui/platform/ios/ui_text_input_ios.h
+-    ui/platform/ios/ui_text_input_ios.mm
+-    ui/platform/ios/ui_utility_ios.h
+     ui/platform/ios/ui_utility_ios.mm
+-    ui/platform/ios/ui_window_insets_ios.h
+     ui/platform/ios/ui_window_insets_ios.mm
+-    ui/platform/ios/ui_window_ios.h
+-    ui/platform/ios/ui_window_ios.mm
+-    ui/platform/ios/ui_window_title_ios.h
+-    ui/platform/ios/ui_window_title_ios.mm
++    ui/platform/mobile/ui_text_input_mobile.cpp
++    ui/platform/mobile/ui_text_input_mobile.h
++    ui/platform/mobile/ui_utility_mobile.h
++    ui/platform/mobile/ui_window_insets_mobile.cpp
++    ui/platform/mobile/ui_window_mobile.cpp
++    ui/platform/mobile/ui_window_mobile.h
++    ui/platform/mobile/ui_window_title_mobile.cpp
++    ui/platform/mobile/ui_window_title_mobile.h
+     ui/platform/win/ui_window_shadow_win.cpp
+     ui/platform/win/ui_window_shadow_win.h
+     ui/platform/win/ui_window_title_win.cpp
+@@ -167,6 +167,7 @@ PRIVATE
+     ui/platform/ui_platform_window_title.h
+     ui/platform/ui_platform_window.cpp
+     ui/platform/ui_platform_window.h
++    ui/platform/ui_platform_window_insets.h
+     ui/platform/ui_platform_utility.h
+     ui/style/style_core.cpp
+     ui/style/style_core.h
+@@ -248,6 +249,8 @@ PRIVATE
+     ui/widgets/fields/input_method_commit.cpp
+     ui/widgets/fields/masked_input_field.cpp
+     ui/widgets/fields/masked_input_field.h
++    ui/widgets/fields/phone_field_menu.cpp
++    ui/widgets/fields/phone_field_menu.h
+     ui/widgets/fields/number_input.cpp
+     ui/widgets/fields/number_input.h
+     ui/widgets/fields/password_input.cpp
+diff --git a/ui/accessible/ui_accessible_item.cpp b/ui/accessible/ui_accessible_item.cpp
+index b14289f58faa268d222c3f628bbd5975155cc463..504a9ff704394bb102781bb68719934ceb63244f 100644
+--- a/ui/accessible/ui_accessible_item.cpp
++++ b/ui/accessible/ui_accessible_item.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "ui/rp_widget.h"
+ #include "base/algorithm.h"
++#include "base/platform/base_platform_info.h"
+ 
+ #include <crl/crl_on_main.h>
+ 
+@@ -143,7 +144,7 @@ QRect Item::rect() const {
+ int Item::childCount() const {
+ 	const auto parent = _parent.get();
+ 	const auto index = parent ? currentIndex() : -1;
+-	if (index < 0) {
++	if (index < 0 || ::Platform::IsMobile()) {
+ 		return 0;
+ 	}
+ 	return parent->accessibilityChildColumnCount(index);
+diff --git a/ui/delayed_activation.cpp b/ui/delayed_activation.cpp
+index 2f64a6cd71a743acb2153e25a834678e9fe39d87..334ff0acbf39cb9a5a15fad9019f233a96bd58b5 100644
+--- a/ui/delayed_activation.cpp
++++ b/ui/delayed_activation.cpp
+@@ -11,9 +11,9 @@
+ #include "base/invoke_queued.h"
+ #include "base/platform/base_platform_info.h"
+ 
+-#if !defined Q_OS_WIN && !defined Q_OS_DARWIN
++#if !defined Q_OS_WIN && !defined Q_OS_DARWIN && !defined Q_OS_ANDROID
+ #include "base/platform/linux/base_linux_xcb_utilities.h"
+-#endif // !Q_OS_WIN && !Q_OS_DARWIN
++#endif // !Q_OS_WIN && !Q_OS_DARWIN && !Q_OS_ANDROID
+ 
+ #include <QtCore/QPointer>
+ #include <QtWidgets/QApplication>
+@@ -53,7 +53,7 @@ void ActivateWindowDelayed(not_null<QWidget*> widget) {
+ 	} else if (std::exchange(Window, widget.get())) {
+ 		return;
+ 	}
+-#if !defined Q_OS_WIN && !defined Q_OS_DARWIN
++#if !defined Q_OS_WIN && !defined Q_OS_DARWIN && !defined Q_OS_ANDROID
+ 	const auto focusAncestor = [&] {
+ 		const auto focusWidget = QApplication::focusWidget();
+ 		if (!focusWidget || !widget->window()) {
+@@ -61,7 +61,7 @@ void ActivateWindowDelayed(not_null<QWidget*> widget) {
+ 		}
+ 		return widget->window()->isAncestorOf(focusWidget);
+ 	}();
+-#endif // !Q_OS_WIN && !Q_OS_DARWIN
++#endif // !Q_OS_WIN && !Q_OS_DARWIN && !Q_OS_ANDROID
+ 	crl::on_main(Window, [=] {
+ 		const auto widget = base::take(Window);
+ 		if (!widget) {
+@@ -73,7 +73,7 @@ void ActivateWindowDelayed(not_null<QWidget*> widget) {
+ 		}
+ 		window->raise();
+ 		window->activateWindow();
+-#if !defined Q_OS_WIN && !defined Q_OS_DARWIN
++#if !defined Q_OS_WIN && !defined Q_OS_DARWIN && !defined Q_OS_ANDROID
+ 		if (::Platform::IsX11() && focusAncestor) {
+ 			using namespace base::Platform::XCB::Library;
+ 			static const auto xcb_set_input_focus_checked = LoadSymbol<
+@@ -94,7 +94,7 @@ void ActivateWindowDelayed(not_null<QWidget*> widget) {
+ 							XCB_CURRENT_TIME)));
+ 			}
+ 		}
+-#endif // !Q_OS_WIN && !Q_OS_DARWIN
++#endif // !Q_OS_WIN && !Q_OS_DARWIN && !Q_OS_ANDROID
+ 	});
+ }
+ 
+diff --git a/ui/effects/spoiler_mess.cpp b/ui/effects/spoiler_mess.cpp
+index b9698bdefc32da284cd09a4cbe8c6a85a96223b0..46f0c828fe0390da57b54d7d1cf6254ec349ae4d 100644
+--- a/ui/effects/spoiler_mess.cpp
++++ b/ui/effects/spoiler_mess.cpp
+@@ -35,13 +35,13 @@ constexpr auto kAutoPauseTimeout = crl::time(1000);
+ 
+ [[nodiscard]] SpoilerMessDescriptor DefaultDescriptorText() {
+ 	const auto ratio = style::DevicePixelRatio();
+-#ifdef Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
+ 	const auto size = style::ConvertScale(64) * ratio;
+ 	const auto particles = 2250;
+-#else // Q_OS_IOS
++#else // DESKTOP_APP_MOBILE
+ 	const auto size = style::ConvertScale(128) * ratio;
+ 	const auto particles = 9000;
+-#endif // Q_OS_IOS
++#endif // DESKTOP_APP_MOBILE
+ 	return {
+ 		.particleFadeInDuration = crl::time(200),
+ 		.particleShownDuration = crl::time(200),
+@@ -891,12 +891,12 @@ bool SpoilerAnimation::repaint(crl::time now) {
+ 
+ void PreloadTextSpoilerMask(rpl::lifetime &lifetime) {
+ 	lifetime.add(JoinDefaultSpoilerTasks);
+-#ifdef Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
+ 	const auto folder = DefaultMaskCacheFolder();
+ 	if (!folder.isEmpty() && QFile::exists(folder + "/text")) {
+ 		return;
+ 	}
+-#endif // Q_OS_IOS
++#endif // DESKTOP_APP_MOBILE
+ 	PrepareTextSpoilerMask();
+ }
+ 
+diff --git a/ui/emoji_config.cpp b/ui/emoji_config.cpp
+index f5b4804b867ae0c5f1115f56ba65a198be2c931e..8c9ceb731358dbc4b5b52fe70e9b19bdf61ab0fc 100644
+--- a/ui/emoji_config.cpp
++++ b/ui/emoji_config.cpp
+@@ -25,11 +25,11 @@
+ 
+ #include <crl/crl_async.h>
+ 
+-#ifdef Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
+ #include <sys/mman.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+-#endif // Q_OS_IOS
++#endif // DESKTOP_APP_MOBILE
+ 
+ namespace Ui {
+ namespace Emoji {
+@@ -214,9 +214,9 @@ void SaveToFile(int id, const QImage &image, int size, int index) {
+ 	Expects(image.bytesPerLine() == image.width() * 4);
+ 
+ 	QFile f(CacheFilePath(size, index));
+-#ifdef Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
+ 	f.remove();
+-#endif // Q_OS_IOS
++#endif // DESKTOP_APP_MOBILE
+ 	if (!f.open(QIODevice::WriteOnly)) {
+ 		if (!QDir::current().mkpath(internal::CacheFileFolder())
+ 			|| !f.open(QIODevice::WriteOnly)) {
+@@ -252,7 +252,7 @@ void SaveToFile(int id, const QImage &image, int size, int index) {
+ 	}
+ }
+ 
+-#ifdef Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
+ 
+ QImage LoadFromFile(int id, int size, int index) {
+ 	const auto rows = RowsCount(index);
+@@ -304,7 +304,7 @@ QImage LoadFromFile(int id, int size, int index) {
+ 	return result;
+ }
+ 
+-#else // Q_OS_IOS
++#else // DESKTOP_APP_MOBILE
+ 
+ QImage LoadFromFile(int id, int size, int index) {
+ 	const auto rows = RowsCount(index);
+@@ -370,7 +370,7 @@ QImage LoadFromFile(int id, int size, int index) {
+ 	return result;
+ }
+ 
+-#endif // Q_OS_IOS
++#endif // DESKTOP_APP_MOBILE
+ 
+ QString SpriteFolder(int id) {
+ 	return id ? internal::SetDataPath(id) + '/' : u":/gui/emoji/"_q;
+@@ -946,12 +946,12 @@ void Instance::generateCache() {
+ 		guard = _generating.make_guard()
+ 	]() mutable {
+ 		auto image = universal->generate(size, index);
+-#ifdef Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
+ 		if (auto mapped = LoadFromFile(universal->id(), size, index)
+ 			; !mapped.isNull()) {
+ 			image = std::move(mapped);
+ 		}
+-#endif // Q_OS_IOS
++#endif // DESKTOP_APP_MOBILE
+ 		crl::on_main(std::move(guard), [
+ 			=,
+ 			image = std::move(image)
+diff --git a/ui/gl/gl_detection.cpp b/ui/gl/gl_detection.cpp
+index 9f5078cf56f40a426f0d2be67f809db9df274b49..fe9916d363fdaaefe4c7ebd6d2a245e82d3a548b 100644
+--- a/ui/gl/gl_detection.cpp
++++ b/ui/gl/gl_detection.cpp
+@@ -13,7 +13,7 @@
+ #include "base/options.h"
+ #include "base/platform/base_platform_info.h"
+ 
+-#if !defined(Q_OS_DARWIN) && !defined(Q_OS_WIN)
++#if !defined(Q_OS_DARWIN) && !defined(Q_OS_WIN) && !defined(Q_OS_ANDROID)
+ #include "base/platform/linux/base_linux_library.h"
+ #endif // !Q_OS_DARWIN && !Q_OS_WIN
+ 
+@@ -45,7 +45,7 @@
+ #endif // !Q_OS_DARWIN && !Q_OS_WIN
+ #endif // Qt >= 6.7 && !DESKTOP_APP_DISABLE_PRIVATE_QT_API
+ 
+-#if !defined(Q_OS_DARWIN) && !defined(Q_OS_WIN)
++#if !defined(Q_OS_DARWIN) && !defined(Q_OS_WIN) && !defined(Q_OS_ANDROID)
+ extern "C" {
+ void _libOpenGL_so_tramp_resolve_all(void) __attribute__((weak));
+ void _libEGL_so_tramp_resolve_all(void) __attribute__((weak));
+@@ -150,7 +150,7 @@ void CrashCheckStart(CrashCheckStage stage) {
+ }
+ 
+ [[nodiscard]] bool OpenGLLibraryAvailable() {
+-#if !defined(Q_OS_DARWIN) && !defined(Q_OS_WIN)
++#if !defined(Q_OS_DARWIN) && !defined(Q_OS_WIN) && !defined(Q_OS_ANDROID)
+ 	static const auto available = [] {
+ 		const auto check = [](void (*tramp)(), const char *name) {
+ 			return !tramp
+diff --git a/ui/integration.cpp b/ui/integration.cpp
+index 732990df41a987eed80053e24c13c68128cf3ddb..45e85b8903d9b81e23d8c307c9555290fbbde1fe 100644
+--- a/ui/integration.cpp
++++ b/ui/integration.cpp
+@@ -171,6 +171,10 @@ QString Integration::phraseFormattingDate() {
+ 	return "Date";
+ }
+ 
++QString Integration::phraseContextSelect() {
++	return "Select";
++}
++
+ QString Integration::phraseButtonOk() {
+ 	return "OK";
+ }
+diff --git a/ui/integration.h b/ui/integration.h
+index d32c720d9d0b223076735acd11371088cb9a99de..0e4016fe83aa620f74037eb9ee99b4be056d5a2b 100644
+--- a/ui/integration.h
++++ b/ui/integration.h
+@@ -93,6 +93,7 @@ public:
+ 	[[nodiscard]] virtual QString phraseFormattingMonospace();
+ 	[[nodiscard]] virtual QString phraseFormattingSpoiler();
+ 	[[nodiscard]] virtual QString phraseFormattingDate();
++	[[nodiscard]] virtual QString phraseContextSelect();
+ 	[[nodiscard]] virtual QString phraseButtonOk();
+ 	[[nodiscard]] virtual QString phraseButtonClose();
+ 	[[nodiscard]] virtual QString phraseButtonCancel();
+diff --git a/ui/layers/box_layer_widget.cpp b/ui/layers/box_layer_widget.cpp
+index 9e3ff535f04d36a706b3c86041d2d2ac2f3b49b2..71f8e1acc6230c5508776bb9aa8bd56509b47dbc 100644
+--- a/ui/layers/box_layer_widget.cpp
++++ b/ui/layers/box_layer_widget.cpp
+@@ -36,6 +36,27 @@ BoxLayerWidget::LoadingProgress::LoadingProgress(
+ : animation(std::move(callback), st) {
+ }
+ 
++namespace {
++
++[[nodiscard]] QMargins OverlapInsets(not_null<const QWidget*> widget) {
++	const auto insets = PhoneInsets();
++	if (insets.isNull()) {
++		return insets;
++	}
++	const auto window = widget->window();
++	const auto area = QRect(
++		widget->mapTo(window, QPoint()),
++		widget->size());
++	const auto free = window->rect().marginsRemoved(insets);
++	return QMargins(
++		std::max(free.left() - area.left(), 0),
++		std::max(free.top() - area.top(), 0),
++		std::max(area.right() - free.right(), 0),
++		std::max(area.bottom() - free.bottom(), 0));
++}
++
++} // namespace
++
+ BoxLayerWidget::BoxLayerWidget(
+ 	QWidget *parent,
+ 	not_null<LayerStackDelegate*> delegate,
+@@ -487,7 +508,7 @@ void BoxLayerWidget::setDimensions(
+ }
+ 
+ QRect BoxLayerWidget::outerRect() const {
+-	return parentWidget()->rect().marginsRemoved(PhoneInsets());
++	return parentWidget()->rect().marginsRemoved(OverlapInsets(parentWidget()));
+ }
+ 
+ int BoxLayerWidget::countRealHeight() const {
+diff --git a/ui/layers/layer_widget.cpp b/ui/layers/layer_widget.cpp
+index 07b11fac292985ad05a81b43b85c1c8e8a3386fb..02338cda4c8bddaab229b7408c2419201095e534 100644
+--- a/ui/layers/layer_widget.cpp
++++ b/ui/layers/layer_widget.cpp
+@@ -24,6 +24,38 @@
+ 
+ namespace Ui {
+ 
++namespace {
++
++constexpr auto kPhoneDuration = crl::time(300);
++constexpr auto kPhoneScale = 0.8;
++
++[[nodiscard]] auto PhoneScale(
++		QPainter &p,
++		const QRect &box,
++		float64 progress,
++		bool showing) {
++	const auto scaled = PhoneMode() && (progress < 1.);
++	if (scaled) {
++		const auto shown = showing
++			? anim::easeOutQuint(1., progress)
++			: progress;
++		const auto scale = kPhoneScale + (1. - kPhoneScale) * shown;
++		const auto center = QRectF(box).center();
++		p.save();
++		p.setRenderHint(QPainter::SmoothPixmapTransform);
++		p.translate(center);
++		p.scale(scale, scale);
++		p.translate(-center);
++	}
++	return gsl::finally([&p, scaled] {
++		if (scaled) {
++			p.restore();
++		}
++	});
++}
++
++} // namespace
++
+ class LayerStackWidget::BackgroundWidget : public RpWidget {
+ public:
+ 	using RpWidget::RpWidget;
+@@ -41,6 +73,9 @@ public:
+ 	void removeBodyCache();
+ 	[[nodiscard]] bool hasBodyCache() const;
+ 	void refreshBodyCache(QPixmap &&bodyCache);
++	void setMainMenuWidth(int width) {
++		_mainMenuWidth = width;
++	}
+ 	void startAnimation(Action action, crl::time duration = 0);
+ 	void skipAnimation(Action action, crl::time duration = 0);
+ 	void finishAnimating();
+@@ -83,6 +118,7 @@ private:
+ 	QRect _specialLayerBox, _specialLayerCacheBox;
+ 	QRect _layerBox, _layerCacheBox;
+ 	int _mainMenuRight = 0;
++	int _mainMenuWidth = 0;
+ 
+ 	bool _mainMenuShown = false;
+ 	bool _specialLayerShown = false;
+@@ -126,7 +162,11 @@ void LayerStackWidget::BackgroundWidget::refreshBodyCache(
+ void LayerStackWidget::BackgroundWidget::startAnimation(
+ 		Action action,
+ 		crl::time duration) {
+-	_duration = (duration > 0) ? duration : st::boxDuration;
++	_duration = PhoneMode()
++		? kPhoneDuration
++		: (duration > 0)
++		? duration
++		: st::boxDuration;
+ 	if (action == Action::ShowMainMenu) {
+ 		setMainMenuShown(true);
+ 	} else if (action != Action::HideLayer
+@@ -184,6 +224,9 @@ void LayerStackWidget::BackgroundWidget::setMainMenuShown(bool shown) {
+ 	_mainMenuCacheWidth = (_mainMenuCache.width() / style::DevicePixelRatio())
+ 		- st::boxRoundShadow.extend.right()
+ 		+ PhoneInsets().left();
++	if (PhoneMode() && _mainMenuCache.isNull()) {
++		_mainMenuCacheWidth = _mainMenuWidth;
++	}
+ 	_mainMenuRight = _mainMenuShown ? _mainMenuCacheWidth : 0;
+ 	checkWasShown(wasShown);
+ }
+@@ -340,6 +383,11 @@ void LayerStackWidget::BackgroundWidget::paintEvent(QPaintEvent *e) {
+ 
+ 	if (!_specialLayerCache.isNull() && specialLayerOpacity > 0) {
+ 		p.setOpacity(specialLayerOpacity);
++		const auto guard = PhoneScale(
++			p,
++			specialLayerBox,
++			specialLayerOpacity,
++			_specialLayerShown);
+ 		auto cacheLeft = specialLayerBox.x() - st::boxRoundShadow.extend.left();
+ 		auto cacheTop = specialLayerBox.y() - (specialLayerBox.y() > 0 ? st::boxRoundShadow.extend.top() : 0);
+ 		Ui::DrawPixmapLeft(
+@@ -361,6 +409,11 @@ void LayerStackWidget::BackgroundWidget::paintEvent(QPaintEvent *e) {
+ 	}
+ 	if (!_layerCache.isNull() && layerOpacity > 0) {
+ 		p.setOpacity(layerOpacity);
++		const auto guard = PhoneScale(
++			p,
++			layerBox,
++			layerOpacity,
++			_layerShown);
+ 		const auto &extend = st::boxRoundShadow.extend;
+ 		Ui::DrawPixmapLeft(
+ 			p,
+@@ -806,6 +859,7 @@ void LayerStackWidget::prepareForAnimation() {
+ 		if (Ui::InFocusChain(_mainMenu)) {
+ 			setFocus();
+ 		}
++		_background->setMainMenuWidth(_mainMenu->x() + _mainMenu->width());
+ 		_mainMenu->hide();
+ 	}
+ 	if (_specialLayer) {
+diff --git a/ui/platform/ios/ui_utility_ios.mm b/ui/platform/ios/ui_utility_ios.mm
+index f27cbd6aa901cd60ef802ecd0da0aa3ede2b4b61..a66355553fec81b393ceed1815e31e2638ea4a42 100644
+--- a/ui/platform/ios/ui_utility_ios.mm
++++ b/ui/platform/ios/ui_utility_ios.mm
+@@ -4,9 +4,7 @@
+ // For license and copyright information please follow this link:
+ // https://github.com/desktop-app/legal/blob/master/LEGAL
+ //
+-#include "ui/platform/ios/ui_utility_ios.h"
+-
+-#include <QtWidgets/QWidget>
++#include "ui/platform/ui_platform_utility.h"
+ 
+ #include <UIKit/UIKit.h>
+ 
+@@ -17,8 +15,4 @@ bool IsApplicationActive() {
+ 		== UIApplicationStateActive;
+ }
+ 
+-bool IsMaximizedNatively(not_null<QWidget*> window) {
+-	return window->isMaximized();
+-}
+-
+ } // namespace Ui::Platform
+diff --git a/ui/platform/ios/ui_window_insets_ios.mm b/ui/platform/ios/ui_window_insets_ios.mm
+index 63772a3620ea1ab29b9d34b643a55813e4181dde..653b02c1f0dfacdf5ab283668564e5d9dae32b57 100644
+--- a/ui/platform/ios/ui_window_insets_ios.mm
++++ b/ui/platform/ios/ui_window_insets_ios.mm
+@@ -4,14 +4,11 @@
+ // For license and copyright information please follow this link:
+ // https://github.com/desktop-app/legal/blob/master/LEGAL
+ //
+-#include "ui/platform/ios/ui_window_insets_ios.h"
++#include "ui/platform/ui_platform_window_insets.h"
+ 
+-#include "base/event_filter.h"
+ #include "base/integration.h"
+ 
+-#include <QtCore/QEvent>
+ #include <QtGui/QWindow>
+-#include <QtWidgets/QWidget>
+ 
+ #include <UIKit/UIKit.h>
+ 
+@@ -61,35 +58,12 @@ void KeyboardTracker::update(NSNotification *notification) {
+ 
+ } // namespace
+ 
+-rpl::producer<QMargins> SafeAreaInsetsValue(not_null<QWidget*> window) {
+-	return [=](auto consumer) {
+-		auto result = rpl::lifetime();
+-
+-		const auto last = result.make_state<std::optional<QMargins>>();
+-		const auto push = [=] {
+-			const auto handle = window->windowHandle();
+-			const auto now = handle ? handle->safeAreaMargins() : QMargins();
+-			if (*last != now) {
+-				*last = now;
+-				consumer.put_next_copy(now);
+-			}
+-		};
+-		base::install_event_filter(window, [=](not_null<QEvent*> e) {
+-			switch (e->type()) {
+-			case QEvent::WinIdChange:
+-			case QEvent::Show:
+-			case QEvent::Resize:
+-			case QEvent::SafeAreaMarginsChange:
+-				push();
+-				break;
+-			default: break;
+-			}
+-			return base::EventFilterResult::Continue;
+-		}, result);
+-		push();
+-
+-		return result;
+-	};
++int StatusBarHeight(not_null<QWindow*> window) {
++	const auto view = reinterpret_cast<UIView*>(window->winId());
++	const auto manager = view.window.windowScene.statusBarManager;
++	return (manager && !manager.statusBarHidden)
++		? int(std::ceil(CGRectGetHeight(manager.statusBarFrame)))
++		: 0;
+ }
+ 
+ rpl::producer<int> KeyboardHeightValue() {
+diff --git a/ui/platform/ios/ui_text_input_ios.mm b/ui/platform/mobile/ui_text_input_mobile.cpp
+similarity index 92%
+rename from ui/platform/ios/ui_text_input_ios.mm
+rename to ui/platform/mobile/ui_text_input_mobile.cpp
+index c11aa9a31c24c61d3805a7213daf86c3c6850f3d..5bba3937ce246fdf6608dac96903ee75a662fa19 100644
+--- a/ui/platform/ios/ui_text_input_ios.mm
++++ b/ui/platform/mobile/ui_text_input_mobile.cpp
+@@ -4,7 +4,7 @@
+ // For license and copyright information please follow this link:
+ // https://github.com/desktop-app/legal/blob/master/LEGAL
+ //
+-#include "ui/platform/ios/ui_text_input_ios.h"
++#include "ui/platform/mobile/ui_text_input_mobile.h"
+ 
+ #include <QtCore/QPointer>
+ #include <QtGui/QInputMethod>
+@@ -53,7 +53,7 @@ protected:
+ private:
+ 	[[nodiscard]] bool pressed(not_null<QMouseEvent*> e);
+ 	[[nodiscard]] bool moved(not_null<QMouseEvent*> e);
+-	[[nodiscard]] bool released();
++	[[nodiscard]] bool released(not_null<QMouseEvent*> e);
+ 
+ 	const not_null<QTextEdit*> _edit;
+ 	std::unique_ptr<QMouseEvent> _press;
+@@ -137,7 +137,7 @@ bool TouchFilter::eventFilter(QObject *object, QEvent *event) {
+ 			}
+ 			break;
+ 		case QEvent::MouseButtonRelease:
+-			if (released()) {
++			if (released(static_cast<QMouseEvent*>(event))) {
+ 				return true;
+ 			}
+ 			break;
+@@ -179,11 +179,14 @@ bool TouchFilter::moved(not_null<QMouseEvent*> e) {
+ 	return true;
+ }
+ 
+-bool TouchFilter::released() {
++bool TouchFilter::released(not_null<QMouseEvent*> e) {
+ 	const auto press = base::take(_press);
++	const auto near = QApplication::startDragDistance();
+ 	if (!press) {
+ 		return false;
+-	} else if (_dragging) {
++	} else if (_dragging
++		|| !_edit->viewport()->rect().marginsAdded(
++			{ near, near, near, near }).contains(e->pos())) {
+ 		return true;
+ 	}
+ 	const auto weak = QPointer<QObject>(this);
+diff --git a/ui/platform/ios/ui_text_input_ios.h b/ui/platform/mobile/ui_text_input_mobile.h
+similarity index 100%
+rename from ui/platform/ios/ui_text_input_ios.h
+rename to ui/platform/mobile/ui_text_input_mobile.h
+diff --git a/ui/platform/ios/ui_utility_ios.h b/ui/platform/mobile/ui_utility_mobile.h
+similarity index 92%
+rename from ui/platform/ios/ui_utility_ios.h
+rename to ui/platform/mobile/ui_utility_mobile.h
+index 71d25b658b58d3749088ef31c7434bd6fe2710bc..51c6b798021f6cb0a5d64022806c1c70cd94395e 100644
+--- a/ui/platform/ios/ui_utility_ios.h
++++ b/ui/platform/mobile/ui_utility_mobile.h
+@@ -9,10 +9,15 @@
+ #include "ui/platform/ui_platform_utility.h"
+ 
+ #include <QtCore/QPoint>
++#include <QtWidgets/QWidget>
+ 
+ namespace Ui {
+ namespace Platform {
+ 
++inline bool IsMaximizedNatively(not_null<QWidget*> window) {
++	return window->isMaximized();
++}
++
+ inline bool TranslucentWindowsSupported() {
+ 	return true;
+ }
+diff --git a/ui/platform/mobile/ui_window_insets_mobile.cpp b/ui/platform/mobile/ui_window_insets_mobile.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..65b74d174eecf78e052a9b6c7239b712138fc88b
+--- /dev/null
++++ b/ui/platform/mobile/ui_window_insets_mobile.cpp
+@@ -0,0 +1,81 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "ui/platform/ui_platform_window_insets.h"
++
++#include "base/event_filter.h"
++#include "base/weak_ptr.h"
++
++#include <crl/crl_on_main.h>
++
++#include <QtCore/QEvent>
++#include <QtCore/QPointer>
++#include <QtCore/QTimer>
++#include <QtGui/QWindow>
++#include <QtWidgets/QWidget>
++
++namespace Ui::Platform {
++
++rpl::producer<QMargins> SafeAreaInsetsValue(not_null<QWidget*> window) {
++	return [=](auto consumer) {
++		auto result = rpl::lifetime();
++
++		const auto alive = result.make_state<base::has_weak_ptr>();
++		const auto last = result.make_state<std::optional<QMargins>>();
++		const auto push = [=] {
++			const auto handle = window->windowHandle();
++			auto now = handle ? handle->safeAreaMargins() : QMargins();
++#ifdef Q_OS_IOS
++			if (handle && !now.left() && !now.right() && !now.bottom()) {
++				now.setTop(StatusBarHeight(handle));
++			}
++#endif // Q_OS_IOS
++			if (*last != now) {
++				*last = now;
++				consumer.put_next_copy(now);
++			}
++		};
++		const auto tracked = result.make_state<QPointer<QWindow>>();
++		const auto tracking = result.make_state<rpl::lifetime>();
++		const auto track = [=] {
++			const auto handle = window->windowHandle();
++			if (*tracked == handle) {
++				return;
++			}
++			*tracked = handle;
++			tracking->destroy();
++			if (handle) {
++				base::install_event_filter(handle, [=](not_null<QEvent*> e) {
++					if (e->type() == QEvent::SafeAreaMarginsChange) {
++						push();
++					}
++					return base::EventFilterResult::Continue;
++				}, *tracking);
++			}
++		};
++		base::install_event_filter(window, [=](not_null<QEvent*> e) {
++			switch (e->type()) {
++			case QEvent::WinIdChange:
++			case QEvent::Show:
++			case QEvent::Resize:
++				track();
++				push();
++				for (const auto delay : { 0, 100, 500 }) {
++					QTimer::singleShot(delay, window, crl::guard(alive, push));
++				}
++				break;
++			default: break;
++			}
++			return base::EventFilterResult::Continue;
++		}, result);
++		track();
++		push();
++
++		return result;
++	};
++}
++
++} // namespace Ui::Platform
+diff --git a/ui/platform/ios/ui_window_ios.mm b/ui/platform/mobile/ui_window_mobile.cpp
+similarity index 97%
+rename from ui/platform/ios/ui_window_ios.mm
+rename to ui/platform/mobile/ui_window_mobile.cpp
+index f6c13d96d82144831ec29903c7ece6901eb6003c..f3d64f859bd5cb7e21d0c8282f1d8b6d4b0fc010 100644
+--- a/ui/platform/ios/ui_window_ios.mm
++++ b/ui/platform/mobile/ui_window_mobile.cpp
+@@ -4,7 +4,7 @@
+ // For license and copyright information please follow this link:
+ // https://github.com/desktop-app/legal/blob/master/LEGAL
+ //
+-#include "ui/platform/ios/ui_window_ios.h"
++#include "ui/platform/mobile/ui_window_mobile.h"
+ 
+ #include "ui/qt_object_factory.h"
+ #include "ui/rp_widget.h"
+diff --git a/ui/platform/ios/ui_window_ios.h b/ui/platform/mobile/ui_window_mobile.h
+similarity index 100%
+rename from ui/platform/ios/ui_window_ios.h
+rename to ui/platform/mobile/ui_window_mobile.h
+diff --git a/ui/platform/ios/ui_window_title_ios.mm b/ui/platform/mobile/ui_window_title_mobile.cpp
+similarity index 89%
+rename from ui/platform/ios/ui_window_title_ios.mm
+rename to ui/platform/mobile/ui_window_title_mobile.cpp
+index 4594949d0f0b6478f53a87d020b7e5d39cb3bfa3..1bd5ee321b40e38aa0af0c8d60063a615d8adf95 100644
+--- a/ui/platform/ios/ui_window_title_ios.mm
++++ b/ui/platform/mobile/ui_window_title_mobile.cpp
+@@ -4,7 +4,7 @@
+ // For license and copyright information please follow this link:
+ // https://github.com/desktop-app/legal/blob/master/LEGAL
+ //
+-#include "ui/platform/ios/ui_window_title_ios.h"
++#include "ui/platform/mobile/ui_window_title_mobile.h"
+ 
+ namespace Ui::Platform {
+ 
+diff --git a/ui/platform/ios/ui_window_title_ios.h b/ui/platform/mobile/ui_window_title_mobile.h
+similarity index 100%
+rename from ui/platform/ios/ui_window_title_ios.h
+rename to ui/platform/mobile/ui_window_title_mobile.h
+diff --git a/ui/platform/ui_platform_utility.h b/ui/platform/ui_platform_utility.h
+index 03b588de42e31d9a7657ef83c0deb94b99707041..7ea22793218bbdeef04e29a3e441082e428fcc46 100644
+--- a/ui/platform/ui_platform_utility.h
++++ b/ui/platform/ui_platform_utility.h
+@@ -87,8 +87,8 @@ struct SystemTextReplaceResult {
+ #include "ui/platform/win/ui_utility_win.h"
+ #elif defined Q_OS_MACOS // Q_OS_WINRT || Q_OS_WIN
+ #include "ui/platform/mac/ui_utility_mac.h"
+-#elif defined Q_OS_IOS // Q_OS_WINRT || Q_OS_WIN || Q_OS_MACOS
+-#include "ui/platform/ios/ui_utility_ios.h"
+-#else // Q_OS_WINRT || Q_OS_WIN || Q_OS_MACOS || Q_OS_IOS
++#elif defined DESKTOP_APP_MOBILE // Q_OS_WINRT || Q_OS_WIN || Q_OS_MACOS
++#include "ui/platform/mobile/ui_utility_mobile.h"
++#else // Q_OS_WINRT || Q_OS_WIN || Q_OS_MACOS || DESKTOP_APP_MOBILE
+ #include "ui/platform/linux/ui_utility_linux.h"
+-#endif // else for Q_OS_WINRT || Q_OS_WIN || Q_OS_MACOS || Q_OS_IOS
++#endif // else for Q_OS_WINRT || Q_OS_WIN || Q_OS_MACOS || DESKTOP_APP_MOBILE
+diff --git a/ui/platform/ios/ui_window_insets_ios.h b/ui/platform/ui_platform_window_insets.h
+similarity index 83%
+rename from ui/platform/ios/ui_window_insets_ios.h
+rename to ui/platform/ui_platform_window_insets.h
+index 117e312bf9dc332cd7f27d4ef6c77174b8bcbb1e..bc2d0d4857773c650d024f3be07e4f9fa22beece 100644
+--- a/ui/platform/ios/ui_window_insets_ios.h
++++ b/ui/platform/ui_platform_window_insets.h
+@@ -13,6 +13,7 @@
+ #include <QtCore/QMargins>
+ 
+ class QWidget;
++class QWindow;
+ 
+ namespace Ui::Platform {
+ 
+@@ -20,4 +21,8 @@ namespace Ui::Platform {
+ 	not_null<QWidget*> window);
+ [[nodiscard]] rpl::producer<int> KeyboardHeightValue();
+ 
++#ifdef Q_OS_IOS
++[[nodiscard]] int StatusBarHeight(not_null<QWindow*> window);
++#endif // Q_OS_IOS
++
+ } // namespace Ui::Platform
+diff --git a/ui/style/style_core_scale.cpp b/ui/style/style_core_scale.cpp
+index 74e79d6d8d7768e7b10538365bbb301066629e59..27d019a1cf7aae7be1f8ce10107f72e96969b59c 100644
+--- a/ui/style/style_core_scale.cpp
++++ b/ui/style/style_core_scale.cpp
+@@ -48,7 +48,7 @@ void SetScale(int scale) {
+ int MaxScaleForRatio(int ratio) {
+ 	Expects(ratio > 0);
+ 
+-	if constexpr (Platform::IsIOS()) {
++	if constexpr (Platform::IsMobile()) {
+ 		if (const auto screen = QGuiApplication::primaryScreen()) {
+ 			const auto size = screen->size();
+ 			const auto side = std::min(size.width(), size.height());
+diff --git a/ui/ui_phone_mode.cpp b/ui/ui_phone_mode.cpp
+index 582165e3678a9cde9e9c0a198cab93794ac3a4d4..dde9d9029df89ecbce6e71d3d34c143e2639a518 100644
+--- a/ui/ui_phone_mode.cpp
++++ b/ui/ui_phone_mode.cpp
+@@ -6,6 +6,7 @@
+ //
+ #include "ui/ui_phone_mode.h"
+ 
++#include "base/platform/base_platform_info.h"
+ #include "styles/style_layers.h"
+ 
+ #include <rpl/variable.h>
+@@ -15,11 +16,7 @@
+ namespace Ui {
+ namespace {
+ 
+-#ifdef Q_OS_IOS
+-bool PhoneModeEnabled = true;
+-#else // Q_OS_IOS
+-bool PhoneModeEnabled = false;
+-#endif // Q_OS_IOS
++bool PhoneModeEnabled = ::Platform::IsMobile();
+ 
+ QSize PhoneViewportNow;
+ 
+diff --git a/ui/ui_touch_input.cpp b/ui/ui_touch_input.cpp
+index 1fa41c83eedf1bb3095b276043713055a997416a..18a8526038f997c5aa7e9be4f428177107a20bb8 100644
+--- a/ui/ui_touch_input.cpp
++++ b/ui/ui_touch_input.cpp
+@@ -35,7 +35,11 @@ constexpr auto kPhoneSpeedDecay = 500.;
+ constexpr auto kDesktopFlingInterval = crl::time(15);
+ constexpr auto kDesktopCatchDelay = crl::time(40);
+ constexpr auto kDesktopOverscrollMultiplier = 2;
+-constexpr auto kPhoneOverscrollMultiplier = 8;
++constexpr auto kPhoneBandCoefficient = 0.55;
++constexpr auto kPhoneBandLimit = 0.95;
++constexpr auto kDirectionStart = 2.;
++constexpr auto kDirectionForced = 10.;
++constexpr auto kVelocityWindow = ulong(80);
+ 
+ [[nodiscard]] bool SendTouchRightClick(
+ 		not_null<QWidget*> child,
+@@ -81,10 +85,23 @@ int TouchFlickLimit() {
+ 	return PhoneMode() ? kPhoneFlickLimit : kMaxScrollFlick;
+ }
+ 
+-int TouchOverscrollMultiplier(bool pullSide) {
+-	return (PhoneMode() && !pullSide)
+-		? kPhoneOverscrollMultiplier
+-		: kDesktopOverscrollMultiplier;
++int TouchOverscrollMultiplier() {
++	return PhoneMode() ? 1 : kDesktopOverscrollMultiplier;
++}
++
++float64 TouchBand(float64 distance, float64 size) {
++	return TouchBand(distance, size, kPhoneBandCoefficient);
++}
++
++float64 TouchBand(float64 distance, float64 size, float64 coefficient) {
++	const auto full = std::max(size, 1.);
++	return full * (1. - 1. / (distance * coefficient / full + 1.));
++}
++
++float64 TouchBandInverse(float64 shift, int size) {
++	const auto full = float64(std::max(size, 1));
++	const auto part = std::min(shift / full, kPhoneBandLimit);
++	return (full / kPhoneBandCoefficient) * part / (1. - part);
+ }
+ 
+ crl::time TouchCatchDelay() {
+@@ -123,6 +140,44 @@ bool TouchFlingStep(QPoint speed, int *elapsed, QPoint *delta) {
+ 	return true;
+ }
+ 
++std::optional<Qt::Orientation> TouchDirection(QPointF delta) {
++	const auto x = std::abs(delta.x());
++	const auto y = std::abs(delta.y());
++	if (x * x + y * y > kDirectionForced * kDirectionForced) {
++		return (x >= y) ? Qt::Horizontal : Qt::Vertical;
++	} else if (y > kDirectionStart && y > 2. * x) {
++		return Qt::Vertical;
++	} else if (x > kDirectionStart && x > 2. * y) {
++		return Qt::Horizontal;
++	}
++	return std::nullopt;
++}
++
++void TouchVelocity::reset() {
++	_samples.clear();
++}
++
++void TouchVelocity::add(QPointF position, ulong time) {
++	const auto old = [&](const Sample &sample) {
++		return (sample.time + kVelocityWindow < time);
++	};
++	_samples.erase(
++		begin(_samples),
++		ranges::find_if_not(_samples, old));
++	_samples.push_back({ position, time });
++}
++
++QPointF TouchVelocity::value(ulong now) const {
++	if (_samples.size() < 2) {
++		return {};
++	}
++	const auto &from = _samples.front();
++	const auto &till = _samples.back();
++	return (till.time > from.time && till.time + kVelocityWindow >= now)
++		? ((till.position - from.position) * 1000. / (till.time - from.time))
++		: QPointF();
++}
++
+ void RequestDisplayFrame() {
+ 	auto chosen = (QWindow*)nullptr;
+ 	for (const auto window : QGuiApplication::topLevelWindows()) {
+@@ -150,6 +205,7 @@ void TouchFlingTimer::setCallback(Fn<void()> callback) {
+ 
+ void TouchFlingTimer::start() {
+ #ifdef Q_OS_IOS
++	_frames.destroy();
+ 	_lastFrame = crl::now();
+ 	_timer.callEach(kFrameFallback);
+ 	crl::on_main_update_requests() | rpl::filter([=] {
+diff --git a/ui/ui_touch_input.h b/ui/ui_touch_input.h
+index fab0b165e1de94b0752f5bfa37660db220270d06..7b120b0269dcef1d6a22231dc10872fe3780dc71 100644
+--- a/ui/ui_touch_input.h
++++ b/ui/ui_touch_input.h
+@@ -20,14 +20,36 @@ namespace Ui {
+ class RpWidget;
+ 
+ [[nodiscard]] int TouchFlickLimit();
+-[[nodiscard]] int TouchOverscrollMultiplier(bool pullSide);
++[[nodiscard]] int TouchOverscrollMultiplier();
++[[nodiscard]] float64 TouchBand(float64 distance, float64 size);
++[[nodiscard]] float64 TouchBand(
++	float64 distance,
++	float64 size,
++	float64 coefficient);
++[[nodiscard]] float64 TouchBandInverse(float64 shift, int size);
+ [[nodiscard]] crl::time TouchCatchDelay();
+ 
+ [[nodiscard]] QPoint TouchDecelerated(QPoint speed, int elapsed);
+ [[nodiscard]] QPoint TouchReleaseSpeed(QPoint speed, crl::time measuredAt);
+ [[nodiscard]] bool TouchFlingStep(QPoint speed, int *elapsed, QPoint *delta);
+ 
+-// Asks for one display refresh, answered by crl::on_main_update_requests().
++[[nodiscard]] std::optional<Qt::Orientation> TouchDirection(QPointF delta);
++
++class TouchVelocity final {
++public:
++	void reset();
++	void add(QPointF position, ulong time);
++	[[nodiscard]] QPointF value(ulong now) const;
++
++private:
++	struct Sample {
++		QPointF position;
++		ulong time = 0;
++	};
++	std::vector<Sample> _samples;
++
++};
++
+ void RequestDisplayFrame();
+ 
+ class TouchFlingTimer final {
+diff --git a/ui/widgets/elastic_scroll.cpp b/ui/widgets/elastic_scroll.cpp
+index 3e3fec3b7536e8521532fba470a8feb8b8ae2107..e736495a9cb80fffdb16347b6b4b5946c91d8370 100644
+--- a/ui/widgets/elastic_scroll.cpp
++++ b/ui/widgets/elastic_scroll.cpp
+@@ -49,9 +49,22 @@ constexpr auto kPullBandStiffness = 2.5;
+ // overscroll default only positions the resting point on that curve,
+ // so collapsing from an expanded default re-traverses the soft range
+ // while pulling deeper than the distance stays stiff.
++constexpr auto kPhoneSpringDecay = 12.57;
++constexpr auto kPhoneBandVelocity = 0.55;
++
++[[nodiscard]] float64 SpringDecay() {
++	return PhoneMode()
++		? kPhoneSpringDecay
++		: (kRubberBandStiffness / kRubberBandPeriod);
++}
++
+ [[nodiscard]] float64 PullAccumulatedFromOverscroll(
+ 		float64 value,
+-		float64 distance) {
++		float64 distance,
++		int size) {
++	if (PhoneMode()) {
++		return TouchBandInverse(value, size);
++	}
+ 	return (value <= distance)
+ 		? value * kPullBandStiffness
+ 		: distance * kPullBandStiffness
+@@ -60,7 +73,11 @@ constexpr auto kPullBandStiffness = 2.5;
+ 
+ [[nodiscard]] float64 PullOverscrollFromAccumulated(
+ 		float64 value,
+-		float64 distance) {
++		float64 distance,
++		int size) {
++	if (PhoneMode()) {
++		return TouchBand(value, size);
++	}
+ 	const auto softAccumulated = distance * kPullBandStiffness;
+ 	return (value <= softAccumulated)
+ 		? value / kPullBandStiffness
+@@ -603,6 +620,13 @@ void ElasticScroll::trackWheelVelocity(
+ 	_lastWheelPhaseMomentum = momentum;
+ }
+ 
++float64 ElasticScroll::overscrollSpringPush() const {
++	return PhoneMode()
++		? ((_springV0 * (_springX0 ? kPhoneBandVelocity : 1.))
++			+ (kPhoneSpringDecay * _springX0))
++		: (_springV0 * kRubberBandAmplitude);
++}
++
+ void ElasticScroll::overscrollSpringStart(int side) {
+ 	_springSide = side;
+ 	_springTarget = (side < 0)
+@@ -618,8 +642,8 @@ void ElasticScroll::overscrollSpringStart(int side) {
+ 	// taken from the stretch when there is one and from the edge side
+ 	// otherwise.
+ 	const auto reference = _springX0 ? _springX0 : float64(_springSide);
+-	const auto push = _springV0 * kRubberBandAmplitude;
+-	const auto decay = kRubberBandStiffness / kRubberBandPeriod;
++	const auto push = overscrollSpringPush();
++	const auto decay = SpringDecay();
+ 	_springPeakTime = ((push != 0.) && ((push > 0.) == (reference > 0.)))
+ 		? std::max(0., (1. / decay) - (_springX0 / push))
+ 		: 0.;
+@@ -633,8 +657,8 @@ void ElasticScroll::overscrollSpringStart(int side) {
+ void ElasticScroll::overscrollSpringUpdate() {
+ 	const auto progress = _overscrollReturnAnimation.value(1.);
+ 	const auto time = progress * kRubberBandMaxReturnDuration / 1000.;
+-	const auto decay = kRubberBandStiffness / kRubberBandPeriod;
+-	const auto value = (_springX0 + (_springV0 * kRubberBandAmplitude * time))
++	const auto decay = SpringDecay();
++	const auto value = (_springX0 + (overscrollSpringPush() * time))
+ 		* std::exp(-decay * time);
+ 	const auto rounded = int(base::SafeRound(value));
+ 	const auto reference = _springX0 ? _springX0 : float64(_springSide);
+@@ -796,6 +820,8 @@ void ElasticScroll::touchScrollTimer() {
+ 			_touchTime += elapsed;
+ 		}
+ 		touchDeaccelerate(elapsed);
++	} else {
++		_touchScrollTimer.cancel();
+ 	}
+ }
+ 
+@@ -1100,9 +1126,10 @@ bool ElasticScroll::handleWheelEvent(
+ 		return !ignore;
+ 	}
+ 	if (touch) {
+-		delta *= TouchOverscrollMultiplier(overscrollPullSide(delta));
++		delta *= TouchOverscrollMultiplier();
+ 	}
+ 	if (!_overscrollAccumulated
++		&& !PhoneMode()
+ 		&& overscrollSpringSide(delta)
+ 		&& !overscrollPullSide(delta)) {
+ 		if (base::OppositeSigns(_pendingOverscrollDelta, delta)) {
+@@ -1191,11 +1218,12 @@ int ElasticScroll::overscrollFromAccumulated(
+ 		: _overscrollDefaultTill));
+ 	const auto baseAccumulated = PullAccumulatedFromOverscroll(
+ 		base,
+-		distance);
++		distance,
++		height());
+ 	const auto total = baseAccumulated + sign * accumulated;
+ 	const auto visual = (total < 0)
+-		? -PullOverscrollFromAccumulated(-total, distance)
+-		: PullOverscrollFromAccumulated(total, distance);
++		? -PullOverscrollFromAccumulated(-total, distance, height())
++		: PullOverscrollFromAccumulated(total, distance, height());
+ 	return int(base::SafeRound(sign * (visual - base)));
+ }
+ 
+@@ -1210,11 +1238,12 @@ int ElasticScroll::overscrollToAccumulated(int side, int overscroll) const {
+ 		: _overscrollDefaultTill));
+ 	const auto baseAccumulated = PullAccumulatedFromOverscroll(
+ 		base,
+-		distance);
++		distance,
++		height());
+ 	const auto visual = base + sign * overscroll;
+ 	const auto total = (visual < 0)
+-		? -PullAccumulatedFromOverscroll(-visual, distance)
+-		: PullAccumulatedFromOverscroll(visual, distance);
++		? -PullAccumulatedFromOverscroll(-visual, distance, height())
++		: PullAccumulatedFromOverscroll(visual, distance, height());
+ 	return int(base::SafeRound(sign * (total - baseAccumulated)));
+ }
+ 
+@@ -1359,11 +1388,17 @@ void ElasticScroll::handleTouchEvent(QTouchEvent *e) {
+ 	} break;
+ 
+ 	case QEvent::TouchCancel: {
++		const auto pressed = _touchPress;
+ 		_touchPress = false;
+ 		_touchScroll = false;
+ 		_touchMaybePressing = false;
+ 		_touchScrollState = TouchScrollState::Manual;
+ 		_touchTimer.cancel();
++		_touchScrollTimer.cancel();
++		touchResetSpeed();
++		if (pressed && PhoneMode()) {
++			sendWheelEvent(Qt::ScrollEnd);
++		}
+ 	} break;
+ 	}
+ }
+diff --git a/ui/widgets/elastic_scroll.h b/ui/widgets/elastic_scroll.h
+index 9faa3e8095b2ffebea8ba979fbd5513c96b81eca..b0ee1b6c41f84ff539e6df882d0d7c2190bfc6c5 100644
+--- a/ui/widgets/elastic_scroll.h
++++ b/ui/widgets/elastic_scroll.h
+@@ -336,6 +336,7 @@ private:
+ 		int delta,
+ 		crl::time timestamp);
+ 	void overscrollSpringStart(int side);
++	[[nodiscard]] float64 overscrollSpringPush() const;
+ 	void overscrollSpringUpdate();
+ 	void updateBarState();
+ 	void overscrollSpringFinish();
+diff --git a/ui/widgets/fields/input_field.cpp b/ui/widgets/fields/input_field.cpp
+index 94f947e8da879131e7ce24aa85583d3d40727348..00141d992839502ac1dc2afb1c2ce88a88a54f1a 100644
+--- a/ui/widgets/fields/input_field.cpp
++++ b/ui/widgets/fields/input_field.cpp
+@@ -18,9 +18,11 @@
+ #include "ui/basic_click_handlers.h"
+ #include "ui/text/text_renderer.h" // kQuoteCollapsedLines
+ #include "ui/widgets/fields/custom_field_object.h"
++#include "ui/widgets/fields/phone_field_menu.h"
+ #include "ui/widgets/labels.h"
+ #include "ui/widgets/popup_menu.h"
+ #include "ui/emoji_config.h"
++#include "ui/ui_phone_mode.h"
+ #include "ui/ui_utility.h"
+ #include "ui/painter.h"
+ #include "ui/qt_object_factory.h"
+@@ -29,9 +31,9 @@
+ #include "styles/style_widgets.h"
+ #include "styles/palette.h"
+ 
+-#ifdef Q_OS_IOS
+-#include "ui/platform/ios/ui_text_input_ios.h"
+-#endif // Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
++#include "ui/platform/mobile/ui_text_input_mobile.h"
++#endif // DESKTOP_APP_MOBILE
+ 
+ #include <QtCore/QtMath>
+ #include <QtCore/QMimeData>
+@@ -1962,7 +1964,7 @@ InputField::InputField(
+ 	Qt::WidgetShortcut) {
+ #ifdef Q_OS_MACOS
+ 	_systemTextReplaces = std::make_unique<SystemTextReplaces>();
+-#elif defined Q_OS_IOS // Q_OS_MACOS
++#elif defined DESKTOP_APP_MOBILE // Q_OS_MACOS
+ 	Platform::TrackTextInputPosition(_inner.get());
+ 	Platform::SetupTextEditTouch(_inner.get());
+ #endif
+@@ -2231,6 +2233,12 @@ void InputField::setBlockquoteCache(
+ 	update();
+ }
+ 
++QAccessible::Role InputField::accessibilityRole() {
++	return ::Platform::IsMobile()
++		? QAccessible::Role::NoRole
++		: QAccessible::Role::EditableText;
++}
++
+ bool InputField::viewportEventInner(QEvent *e) {
+ 	if (e->type() == QEvent::Paint && _customObject) {
+ 		_customObject->setNow(crl::now());
+@@ -4595,7 +4603,7 @@ bool InputField::ShouldSubmit(
+ 	const auto shift = modifiers.testFlag(Qt::ShiftModifier);
+ 	const auto ctrl = modifiers.testFlag(Qt::ControlModifier)
+ 		|| modifiers.testFlag(Qt::MetaModifier);
+-	if (::Platform::IsIOS() && !ctrl) {
++	if (::Platform::IsMobile() && !ctrl) {
+ 		return false;
+ 	}
+ 	return (ctrl && shift)
+@@ -6094,6 +6102,10 @@ bool InputField::jumpOutOfBlockByBackspace() {
+ }
+ 
+ void InputField::contextMenuEventInner(QContextMenuEvent *e) {
++	const auto phone = PhoneMode();
++	if (phone) {
++		MovePhoneFieldCursor(_inner.get(), e->pos());
++	}
+ 	const auto menu = _inner->createStandardContextMenu();
+ 	if (!menu) {
+ 		return;
+@@ -6108,8 +6120,22 @@ void InputField::contextMenuEventInner(QContextMenuEvent *e) {
+ 		std::vector<Fn<void(not_null<PopupMenu*>)>> setups;
+ 	};
+ 	const auto state = std::make_shared<State>();
++	const auto localPos = e->pos();
+ 	const auto globalPos = e->globalPos();
+ 	const auto show = crl::guard(this, [=] {
++		if (phone) {
++			const auto again = [=] {
++				auto event = QContextMenuEvent(
++					QContextMenuEvent::Mouse,
++					localPos,
++					globalPos);
++				contextMenuEventInner(&event);
++			};
++			AddPhoneFieldSelect(_inner.get(), menu, localPos, [=] {
++				crl::on_main(this, again);
++			});
++			TidyPhoneFieldMenu(menu);
++		}
+ 		_contextMenu = base::make_unique_q<PopupMenu>(this, menu, _st.menu);
+ 		for (const auto &setup : state->setups) {
+ 			setup(_contextMenu.get());
+diff --git a/ui/widgets/fields/input_field.h b/ui/widgets/fields/input_field.h
+index 836d8a1cff94f78a62a88591f88c27a19204f843..f83eb65a5b5d89d91d4db99e7adddd88418c5064 100644
+--- a/ui/widgets/fields/input_field.h
++++ b/ui/widgets/fields/input_field.h
+@@ -202,9 +202,7 @@ public:
+ 		rpl::producer<QString> placeholder = nullptr,
+ 		const TextWithTags &value = TextWithTags());
+ 
+-	QAccessible::Role accessibilityRole() override {
+-		return QAccessible::Role::EditableText;
+-	}
++	QAccessible::Role accessibilityRole() override;
+ 	QString accessibilityName() override {
+ 		return _placeholderFull.current();
+ 	}
+diff --git a/ui/widgets/fields/masked_input_field.cpp b/ui/widgets/fields/masked_input_field.cpp
+index ec7c1f71454452f2adc0af6ed39cacc564f343f3..378c8c599e9b99c2deaf260f812c8da4611eee88 100644
+--- a/ui/widgets/fields/masked_input_field.cpp
++++ b/ui/widgets/fields/masked_input_field.cpp
+@@ -6,6 +6,7 @@
+ //
+ #include "ui/widgets/fields/masked_input_field.h"
+ 
++#include "base/platform/base_platform_info.h"
+ #include "base/qt/qt_common_adapters.h"
+ #include "ui/painter.h"
+ #include "ui/widgets/popup_menu.h"
+@@ -13,9 +14,9 @@
+ #include "styles/palette.h"
+ #include "styles/style_widgets.h"
+ 
+-#ifdef Q_OS_IOS
+-#include "ui/platform/ios/ui_text_input_ios.h"
+-#endif // Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
++#include "ui/platform/mobile/ui_text_input_mobile.h"
++#endif // DESKTOP_APP_MOBILE
+ 
+ #include <QtWidgets/QCommonStyle>
+ #include <QtWidgets/QApplication>
+@@ -109,9 +110,9 @@ MaskedInputField::MaskedInputField(
+ 	startBorderAnimation();
+ 	finishAnimating();
+ 
+-#ifdef Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
+ 	Platform::TrackTextInputPosition(this);
+-#endif // Q_OS_IOS
++#endif // DESKTOP_APP_MOBILE
+ }
+ 
+ void MaskedInputField::updatePalette() {
+@@ -325,6 +326,13 @@ void MaskedInputField::inputMethodEvent(QInputMethodEvent *e) {
+ 	update();
+ }
+ 
++QVariant MaskedInputField::inputMethodQuery(
++		Qt::InputMethodQuery query) const {
++	return (::Platform::IsMobile() && query == Qt::ImEnterKeyType)
++		? QVariant(int(Qt::EnterKeyReturn))
++		: QLineEdit::inputMethodQuery(query);
++}
++
+ void MaskedInputField::showError() {
+ 	showErrorNoFocus();
+ 	if (!hasFocus()) {
+@@ -400,7 +408,11 @@ void MaskedInputField::keyPressEvent(QKeyEvent *e) {
+ 	QString wasText(_oldtext);
+ 	int32 wasCursor(_oldcursor);
+ 
+-	if (_customUpDown && (e->key() == Qt::Key_Up || e->key() == Qt::Key_Down || e->key() == Qt::Key_PageUp || e->key() == Qt::Key_PageDown)) {
++	const auto submit = (e->key() == Qt::Key_Return)
++		|| (e->key() == Qt::Key_Enter);
++	if (submit && ::Platform::IsMobile()) {
++		e->accept();
++	} else if (_customUpDown && (e->key() == Qt::Key_Up || e->key() == Qt::Key_Down || e->key() == Qt::Key_PageUp || e->key() == Qt::Key_PageDown)) {
+ 		e->ignore();
+ 	} else if (e == QKeySequence::DeleteStartOfWord && hasSelectedText()) {
+ 		e->accept();
+@@ -421,7 +433,7 @@ void MaskedInputField::keyPressEvent(QKeyEvent *e) {
+ 	if (e->key() == Qt::Key_Escape) {
+ 		e->ignore();
+ 		cancelled();
+-	} else if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
++	} else if (submit) {
+ 		submitted(e->modifiers());
+ #ifdef Q_OS_MACOS
+ 	} else if (e->key() == Qt::Key_E && e->modifiers().testFlag(Qt::ControlModifier)) {
+diff --git a/ui/widgets/fields/masked_input_field.h b/ui/widgets/fields/masked_input_field.h
+index d938e30b59d17554f3af46f0df6baf799910c5e3..8609573079ac2315d67a9a4229f0410a55ee76f9 100644
+--- a/ui/widgets/fields/masked_input_field.h
++++ b/ui/widgets/fields/masked_input_field.h
+@@ -87,6 +87,7 @@ protected:
+ 	void resizeEvent(QResizeEvent *e) override;
+ 	void contextMenuEvent(QContextMenuEvent *e) override;
+ 	void inputMethodEvent(QInputMethodEvent *e) override;
++	QVariant inputMethodQuery(Qt::InputMethodQuery query) const override;
+ 
+ 	virtual void correctValue(
+ 		const QString &was,
+diff --git a/ui/widgets/fields/phone_field_menu.cpp b/ui/widgets/fields/phone_field_menu.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..66380ac5647c289f615c53f9ee591cd68ad30d55
+--- /dev/null
++++ b/ui/widgets/fields/phone_field_menu.cpp
+@@ -0,0 +1,84 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "ui/widgets/fields/phone_field_menu.h"
++
++#include "ui/integration.h"
++
++#include <QtGui/QTextCursor>
++#include <QtWidgets/QMenu>
++#include <QtWidgets/QTextEdit>
++
++namespace Ui {
++namespace {
++
++[[nodiscard]] QTextCursor WordAt(not_null<QTextEdit*> edit, QPoint position) {
++	auto result = edit->cursorForPosition(position);
++	result.select(QTextCursor::WordUnderCursor);
++	return result;
++}
++
++} // namespace
++
++void MovePhoneFieldCursor(not_null<QTextEdit*> edit, QPoint position) {
++	if (!edit->textCursor().hasSelection()) {
++		edit->setTextCursor(edit->cursorForPosition(position));
++	}
++}
++
++void AddPhoneFieldSelect(
++		not_null<QTextEdit*> edit,
++		not_null<QMenu*> menu,
++		QPoint position,
++		Fn<void()> selected) {
++	if (edit->textCursor().hasSelection()
++		|| !WordAt(edit, position).hasSelection()) {
++		return;
++	}
++	const auto action = new QAction(
++		Integration::Instance().phraseContextSelect(),
++		menu);
++	action->setObjectName(u"select-word"_q);
++	QObject::connect(action, &QAction::triggered, edit, [=] {
++		edit->setTextCursor(WordAt(edit, position));
++		selected();
++	});
++	const auto actions = menu->actions();
++	const auto i = ranges::find(
++		actions,
++		u"select-all"_q,
++		&QAction::objectName);
++	menu->insertAction((i != actions.end()) ? *i : nullptr, action);
++}
++
++void TidyPhoneFieldMenu(not_null<QMenu*> menu) {
++	auto separator = (QAction*)nullptr;
++	auto filled = false;
++	for (const auto action : menu->actions()) {
++		if (action->isSeparator()) {
++			menu->removeAction(action);
++			if (filled && !separator) {
++				separator = action;
++			}
++			continue;
++		} else if (!action->isEnabled()) {
++			menu->removeAction(action);
++			continue;
++		}
++		if (separator) {
++			menu->insertAction(action, separator);
++			separator = nullptr;
++		}
++		filled = true;
++		action->setText(action->text().section('\t', 0, 0));
++		action->setShortcut(QKeySequence());
++		if (const auto submenu = action->menu()) {
++			TidyPhoneFieldMenu(submenu);
++		}
++	}
++}
++
++} // namespace Ui
+diff --git a/ui/widgets/fields/phone_field_menu.h b/ui/widgets/fields/phone_field_menu.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ca309abaf2a4d2656190f54495e6e4b3199dbf4
+--- /dev/null
++++ b/ui/widgets/fields/phone_field_menu.h
+@@ -0,0 +1,24 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "base/basic_types.h"
++
++class QMenu;
++class QTextEdit;
++
++namespace Ui {
++
++void MovePhoneFieldCursor(not_null<QTextEdit*> edit, QPoint position);
++void AddPhoneFieldSelect(
++	not_null<QTextEdit*> edit,
++	not_null<QMenu*> menu,
++	QPoint position,
++	Fn<void()> selected);
++void TidyPhoneFieldMenu(not_null<QMenu*> menu);
++
++} // namespace Ui
+diff --git a/ui/widgets/scroll_area.cpp b/ui/widgets/scroll_area.cpp
+index 4db3e2ffca499f8934520d7fb98a7ee62d0d55de..e4c15114a486d26365add339e460a22498eace30 100644
+--- a/ui/widgets/scroll_area.cpp
++++ b/ui/widgets/scroll_area.cpp
+@@ -566,6 +566,8 @@ void ScrollArea::touchScrollTimer() {
+ 			_touchTime += elapsed;
+ 		}
+ 		touchDeaccelerate(elapsed);
++	} else {
++		_touchScrollTimer.cancel();
+ 	}
+ }
+ 
+diff --git a/ui/widgets/separate_panel.cpp b/ui/widgets/separate_panel.cpp
+index 96c25021831a33b9ebf65cfb0c6a37622d3df266..f81c5dfdad12ffdcea73ed152b4e0f8c37dfca9c 100644
+--- a/ui/widgets/separate_panel.cpp
++++ b/ui/widgets/separate_panel.cpp
+@@ -34,9 +34,9 @@
+ #include "styles/style_layers.h"
+ #include "styles/palette.h"
+ 
+-#ifdef Q_OS_IOS
+-#include "ui/platform/ios/ui_window_insets_ios.h"
+-#endif // Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
++#include "ui/platform/ui_platform_window_insets.h"
++#endif // DESKTOP_APP_MOBILE
+ 
+ #include <QtGui/QWindow>
+ #include <QtGui/QScreen>
+@@ -469,17 +469,19 @@ SeparatePanel::SeparatePanel(SeparatePanelArgs &&args)
+ 		}
+ 	}, lifetime());
+ 
+-#ifdef Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
+ 	rpl::combine(
+ 		Platform::SafeAreaInsetsValue(this),
+ 		Platform::KeyboardHeightValue()
+ 	) | rpl::on_next([=](QMargins insets, int keyboard) {
++		_keyboard = (keyboard > insets.bottom()) ? keyboard : 0;
++		_safeArea = insets;
+ 		_padding = insets;
+ 		_padding.setBottom(std::max(insets.bottom(), keyboard));
+ 		updateControlsGeometry();
+ 		update();
+ 	}, lifetime());
+-#endif // Q_OS_IOS
++#endif // DESKTOP_APP_MOBILE
+ }
+ 
+ SeparatePanel::~SeparatePanel() = default;
+@@ -490,6 +492,7 @@ void SeparatePanel::setTitle(rpl::producer<QString> title) {
+ 	_title->setAttribute(Qt::WA_TransparentForMouseEvents);
+ 	_title->setVisible(!_fullscreen.current());
+ 	updateTitleGeometry(width());
++	raiseLayer();
+ }
+ 
+ void SeparatePanel::setTitleHeight(int height) {
+@@ -593,10 +596,14 @@ void SeparatePanel::createFullScreenButtons() {
+ 	} else {
+ 		_fsMenuToggle = nullptr;
+ 	}
+-	geometryValue() | rpl::on_next([=](QRect geometry) {
++	rpl::combine(
++		geometryValue(),
++		_safeArea.value()
++	) | rpl::on_next([=](QRect geometry, QMargins safeArea) {
+ 		if (_fsAllowChildControls) {
+ 			geometry = QRect(QPoint(), size());
+ 		}
++		geometry = geometry.marginsRemoved(safeArea);
+ 		const auto shift = st::separatePanelClose.rippleAreaPosition;
+ 		_fsBack->move(geometry.topLeft() + shift);
+ 		_fsBack->resize(st::fullScreenPanelBack.width, st::fullScreenPanelBack.height);
+@@ -618,6 +625,9 @@ void SeparatePanel::initFullScreenButton(not_null<QWidget*> button) {
+ 	button->setWindowFlags(Qt::WindowFlags(Qt::FramelessWindowHint)
+ 		| Qt::BypassWindowManagerHint
+ 		| Qt::NoDropShadowWindowHint
++		| (::Platform::IsMobile()
++			? Qt::WindowDoesNotAcceptFocus
++			: Qt::WindowType())
+ 		| Qt::Tool);
+ 	button->setAttribute(Qt::WA_MacAlwaysShowToolWindow);
+ 	button->setAttribute(Qt::WA_OpaquePaintEvent, false);
+@@ -842,6 +852,7 @@ void SeparatePanel::setMenuAllowed(
+ 	if (const auto onstack = _menuToggleCreated) {
+ 		onstack(_menuToggle.data(), false);
+ 	}
++	raiseLayer();
+ 	if (!_animationCache.isNull()) {
+ 		const auto rect = _menuToggle->geometry()
+ 			| (_title ? _title->geometry() : QRect())
+@@ -1082,6 +1093,9 @@ void SeparatePanel::initLayout(const SeparatePanelArgs &args) {
+ 	setWindowFlags(Qt::WindowFlags(Qt::FramelessWindowHint)
+ 		| Qt::WindowStaysOnTopHint
+ 		| Qt::NoDropShadowWindowHint
++		| (::Platform::IsMobile()
++			? Qt::ExpandedClientAreaHint
++			: Qt::WindowType())
+ 		| Qt::Dialog);
+ 	setAttribute(Qt::WA_MacAlwaysShowToolWindow);
+ 	setAttribute(Qt::WA_NoSystemBackground, true);
+@@ -1199,6 +1213,7 @@ void SeparatePanel::updateControlsVisibility(bool fullscreen) {
+ 			_fsBack->setVisible(false);
+ 		}
+ 	}
++	raiseLayer();
+ }
+ 
+ void SeparatePanel::finishClose() {
+@@ -1282,12 +1297,17 @@ void SeparatePanel::ensureLayerCreated() {
+ 	if (_layer) {
+ 		return;
+ 	}
++	// On phones the dim covers the title and the safe areas as well,
++	// and the boxes keep themselves inside of the phone insets.
++	const auto parent = ::Platform::IsMobile()
++		? static_cast<RpWidget*>(this)
++		: _body.data();
+ 	_layer = base::make_unique_q<LayerStackWidget>(
+-		_body,
++		parent,
+ 		crl::guard(this, [=] { return std::make_shared<PanelShow>(this); }));
+-	_layer->setHideByBackgroundClick(false);
++	_layer->setHideByBackgroundClick(::Platform::IsMobile());
+ 	_layer->move(0, 0);
+-	_body->sizeValue(
++	parent->sizeValue(
+ 	) | rpl::on_next([=](QSize size) {
+ 		_layer->resize(size);
+ 	}, _layer->lifetime());
+@@ -1299,6 +1319,12 @@ void SeparatePanel::ensureLayerCreated() {
+ 	}, _layer->lifetime());
+ }
+ 
++void SeparatePanel::raiseLayer() {
++	if (_layer) {
++		_layer->raise();
++	}
++}
++
+ void SeparatePanel::destroyLayer() {
+ 	if (!_layer) {
+ 		return;
+@@ -1331,9 +1357,7 @@ void SeparatePanel::showInner(base::unique_qptr<RpWidget> inner) {
+ 	}, _inner->lifetime());
+ 	_inner->show();
+ 
+-	if (_layer) {
+-		_layer->raise();
+-	}
++	raiseLayer();
+ 
+ 	showAndActivate();
+ }
+@@ -1388,6 +1412,8 @@ QRect SeparatePanel::innerGeometry() const {
+ void SeparatePanel::toggleFullScreen(bool fullscreen) {
+ 	if (fullscreen) {
+ 		showFullScreen();
++	} else if (::Platform::IsMobile()) {
++		showMaximized();
+ 	} else {
+ 		showNormal();
+ 	}
+@@ -1408,7 +1434,18 @@ rpl::producer<bool> SeparatePanel::fullScreenValue() const {
+ }
+ 
+ QMargins SeparatePanel::computePadding() const {
+-	return _fullscreen.current() ? QMargins() : _padding;
++	return _fullscreen.current() ? QMargins(0, 0, 0, _keyboard) : _padding;
++}
++
++QMargins SeparatePanel::fullScreenSafeArea() const {
++	if (!_fullscreen.current()) {
++		return {};
++	}
++	auto result = _safeArea.current();
++	if (_keyboard) {
++		result.setBottom(0);
++	}
++	return result;
+ }
+ 
+ void SeparatePanel::initGeometry(QSize size) {
+@@ -1419,16 +1456,17 @@ void SeparatePanel::initGeometry(QSize size) {
+ 		? parent->screen()
+ 		: QGuiApplication::primaryScreen();
+ 	const auto available = screen ? screen->availableGeometry() : QRect();
+-#ifdef Q_OS_IOS
++#ifdef DESKTOP_APP_MOBILE
+ 	_useTransparency = false;
+ 	setAttribute(Qt::WA_OpaquePaintEvent);
+ 	if (const auto handle = parent ? parent->windowHandle() : nullptr) {
+ 		_padding = handle->safeAreaMargins();
+ 	}
+ 	setGeometry(available);
++	setWindowState(windowState() | Qt::WindowMaximized);
+ 	updateControlsGeometry();
+ 	return;
+-#endif // Q_OS_IOS
++#endif // DESKTOP_APP_MOBILE
+ 	const auto parentGeometry = (parent && parent->isVisible())
+ 		? parent->geometry()
+ 		: available;
+@@ -1476,7 +1514,7 @@ void SeparatePanel::initGeometry(QSize size) {
+ }
+ 
+ void SeparatePanel::updateGeometry(QSize size) {
+-	if (!::Platform::IsIOS() && !_fullscreen.current()) {
++	if (!::Platform::IsMobile() && !_fullscreen.current()) {
+ 		size = QRect(QPoint(), size).marginsAdded(_padding).size();
+ 		if (_allowResize) {
+ 			setMinimumSize(size);
+@@ -1536,7 +1574,7 @@ void SeparatePanel::paintEvent(QPaintEvent *e) {
+ 			return;
+ 		}
+ 	}
+-	if (::Platform::IsIOS()) {
++	if (::Platform::IsMobile()) {
+ 		const auto bg = computeBgColors();
+ 		const auto bottom = height() - _padding.bottom();
+ 		p.fillRect(0, 0, width(), bottom, bg.title);
+@@ -1728,7 +1766,7 @@ void SeparatePanel::closeEvent(QCloseEvent *e) {
+ }
+ 
+ void SeparatePanel::mousePressEvent(QMouseEvent *e) {
+-	if (::Platform::IsIOS() || _fullscreen.current()) {
++	if (::Platform::IsMobile() || _fullscreen.current()) {
+ 		return;
+ 	}
+ 	auto dragArea = myrtlrect(
+diff --git a/ui/widgets/separate_panel.h b/ui/widgets/separate_panel.h
+index 3b058b9c325f8ce888e658e61416721b7954e63c..10b2bf8bd0fcc2c7cd53f3fa48c37b83f3e11b7d 100644
+--- a/ui/widgets/separate_panel.h
++++ b/ui/widgets/separate_panel.h
+@@ -85,6 +85,7 @@ public:
+ 	void allowChildFullScreenControls(bool allow);
+ 	[[nodiscard]] rpl::producer<bool> fullScreenValue() const;
+ 	[[nodiscard]] QMargins computePadding() const;
++	[[nodiscard]] QMargins fullScreenSafeArea() const;
+ 
+ 	void setHideOnDeactivate(bool hideOnDeactivate);
+ 	void setAnchorData(Platform::ForeignParent transientParent);
+@@ -174,6 +175,7 @@ private:
+ 	[[nodiscard]] QPixmap createBorderImage(QColor color) const;
+ 	void opacityCallback();
+ 	void ensureLayerCreated();
++	void raiseLayer();
+ 	void destroyLayer();
+ 
+ 	void updateTitleGeometry(int newWidth) const;
+@@ -236,6 +238,8 @@ private:
+ 	bool _backAllowed = false;
+ 	bool _closeAllowed = true;
+ 	style::margins _padding;
++	rpl::variable<QMargins> _safeArea;
++	int _keyboard = 0;
+ 
+ 	bool _dragging = false;
+ 	QPoint _dragStartMousePosition;

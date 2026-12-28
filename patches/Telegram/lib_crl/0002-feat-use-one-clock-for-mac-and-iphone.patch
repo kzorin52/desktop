@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 14:50:20 +0300
+Subject: [PATCH] feat: use one clock for mac and iphone
+
+---
+ CMakeLists.txt           |  7 +++++-
+ crl/ios/crl_time_ios.cpp | 46 ----------------------------------------
+ 2 files changed, 6 insertions(+), 47 deletions(-)
+ delete mode 100644 crl/ios/crl_time_ios.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 17631144df3edd5bed4a579e0518c545e251d94b..99c54b5a5e94248c2ff062106846be01dcbb8e99 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -34,7 +34,6 @@ PRIVATE
+     crl/dispatch/crl_dispatch_queue.h
+     crl/dispatch/crl_dispatch_semaphore.cpp
+     crl/dispatch/crl_dispatch_semaphore.h
+-    crl/ios/crl_time_ios.cpp
+     crl/mac/crl_mac_time.cpp
+     crl/linux/crl_linux_time.cpp
+     crl/qt/crl_qt_async.h
+@@ -59,6 +58,12 @@ PRIVATE
+     crl/crl_time.h
+ )
+ 
++if (DESKTOP_APP_ANDROID)
++    set_source_files_properties(${src_loc}/crl/linux/crl_linux_time.cpp PROPERTIES HEADER_FILE_ONLY FALSE)
++elseif (DESKTOP_APP_IOS)
++    set_source_files_properties(${src_loc}/crl/mac/crl_mac_time.cpp PROPERTIES HEADER_FILE_ONLY FALSE)
++endif()
++
+ target_include_directories(lib_crl
+ PUBLIC
+     ${src_loc}
+diff --git a/crl/ios/crl_time_ios.cpp b/crl/ios/crl_time_ios.cpp
+deleted file mode 100644
+index e35f34edc80652c648e15821a083c7a34661eb8f..0000000000000000000000000000000000000000
+--- a/crl/ios/crl_time_ios.cpp
++++ /dev/null
+@@ -1,46 +0,0 @@
+-// This file is part of Desktop App Toolkit,
+-// a set of libraries for developing nice desktop applications.
+-//
+-// For license and copyright information please follow this link:
+-// https://github.com/desktop-app/legal/blob/master/LEGAL
+-//
+-#include <crl/crl_time.h>
+-
+-#ifdef CRL_USE_MAC_TIME
+-
+-#include <mach/mach_time.h>
+-
+-namespace crl::details {
+-namespace {
+-
+-double Frequency/* = 0.*/;
+-double ProfileFrequency/* = 0.*/;
+-
+-} // namespace
+-
+-void init() {
+-	mach_timebase_info_data_t tb = { 0, 0 };
+-	mach_timebase_info(&tb);
+-	Frequency = (double(tb.numer) / tb.denom) / 1000000.;
+-	ProfileFrequency = (double(tb.numer) / tb.denom) / 1000.;
+-}
+-
+-inner_time_type current_value() {
+-	return mach_absolute_time();
+-}
+-
+-time convert(inner_time_type value) {
+-	return time(value * Frequency);
+-}
+-
+-inner_profile_type current_profile_value() {
+-	return mach_absolute_time();
+-}
+-
+-profile_time convert_profile(inner_profile_type value) {
+-	return profile_time(value * ProfileFrequency);
+-}
+-
+-} // namespace crl::details
+-
+-#endif // CRL_USE_MAC_TIME

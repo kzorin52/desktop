@@ -1,0 +1,1173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 14:50:20 +0300
+Subject: [PATCH] feat: show web views on iphone
+
+---
+ CMakeLists.txt                       |  13 ++-
+ webview/platform/ios/webview_ios.cpp |  57 ---------
+ webview/platform/ios/webview_ios.h   |  31 +++++
+ webview/platform/ios/webview_ios.mm  | 165 +++++++++++++++++++++++++++
+ webview/platform/mac/webview_mac.mm  | 155 ++++++++++++++++++-------
+ webview/webview_dialog.cpp           |  60 ++++++++--
+ webview/webview_dialog_mobile.cpp    | 150 ++++++++++++++++++++++++
+ webview/webview_dialog_mobile.h      |  28 +++++
+ webview/webview_embed.cpp            |  66 ++++++++++-
+ webview/webview_interface.h          |  24 +++-
+ 10 files changed, 631 insertions(+), 118 deletions(-)
+ delete mode 100644 webview/platform/ios/webview_ios.cpp
+ create mode 100644 webview/platform/ios/webview_ios.h
+ create mode 100644 webview/platform/ios/webview_ios.mm
+ create mode 100644 webview/webview_dialog_mobile.cpp
+ create mode 100644 webview/webview_dialog_mobile.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e24b87d986f5a5bc1b4a6338c9091eda4a4fa553..c04ff614c5137467bc5fb518cdcb115fb59071dd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -18,11 +18,14 @@ PRIVATE
+     webview/webview_data_stream_memory.h
+     webview/webview_dialog.cpp
+     webview/webview_dialog.h
++    webview/webview_dialog_mobile.cpp
++    webview/webview_dialog_mobile.h
+     webview/webview_embed.cpp
+     webview/webview_embed.h
+     webview/webview_interface.h
+ 
+-    webview/platform/ios/webview_ios.cpp
++    webview/platform/ios/webview_ios.h
++    webview/platform/ios/webview_ios.mm
+ 
+     webview/platform/mac/webview_mac.h
+     webview/platform/mac/webview_mac.mm
+@@ -60,6 +63,14 @@ PUBLIC
+     desktop-app::lib_base
+ )
+ 
++if (DESKTOP_APP_IOS)
++    set_source_files_properties(${src_loc}/webview/platform/mac/webview_mac.mm PROPERTIES
++        HEADER_FILE_ONLY FALSE
++        SKIP_AUTOGEN FALSE
++    )
++    target_link_frameworks(lib_webview PUBLIC WebKit Network)
++endif()
++
+ if (WIN32)
+     nuget_add_webview(lib_webview)
+ elseif (LINUX)
+diff --git a/webview/platform/ios/webview_ios.cpp b/webview/platform/ios/webview_ios.cpp
+deleted file mode 100644
+index 8a28203aa0545728ae045ccd846cebde5b0fae51..0000000000000000000000000000000000000000
+--- a/webview/platform/ios/webview_ios.cpp
++++ /dev/null
+@@ -1,57 +0,0 @@
+-// This file is part of Desktop App Toolkit,
+-// a set of libraries for developing nice desktop applications.
+-//
+-// For license and copyright information please follow this link:
+-// https://github.com/desktop-app/legal/blob/master/LEGAL
+-//
+-#include "webview/webview_interface.h"
+-
+-#include "base/random.h"
+-
+-namespace Webview {
+-
+-Available Availability() {
+-	return {
+-		.error = Available::Error::NotSupported,
+-		.details = "Web pages don't open inside the app on iPhone.",
+-	};
+-}
+-
+-bool HiddenSupported() {
+-	return false;
+-}
+-
+-bool KnownVulnerable() {
+-	return false;
+-}
+-
+-bool SupportsEmbedAfterCreate() {
+-	return false;
+-}
+-
+-bool SeparateStorageIdSupported() {
+-	return false;
+-}
+-
+-std::unique_ptr<Interface> CreateInstance(Config config) {
+-	return nullptr;
+-}
+-
+-std::string GenerateStorageToken() {
+-	constexpr auto kSize = 16;
+-	auto result = std::string(kSize, ' ');
+-	base::RandomFill(result.data(), result.size());
+-	return result;
+-}
+-
+-void ClearStorageDataByToken(const std::string &token) {
+-}
+-
+-bool DeferTemporaryStorageRemoval(const QString &path) {
+-	return false;
+-}
+-
+-void ClearStaleTemporaryStorage() {
+-}
+-
+-} // namespace Webview
+diff --git a/webview/platform/ios/webview_ios.h b/webview/platform/ios/webview_ios.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6b56af9547435510b9185b11dabbc7263dc0524
+--- /dev/null
++++ b/webview/platform/ios/webview_ios.h
+@@ -0,0 +1,31 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "webview/webview_interface.h"
++
++#import <Foundation/Foundation.h>
++#import <Network/Network.h>
++#import <Network/NSURLSession+Network.h>
++
++@class WKUserContentController;
++@class WKWebView;
++@class WKWebViewConfiguration;
++
++namespace Webview {
++
++void PrepareConfiguration(WKWebViewConfiguration *configuration);
++void PrepareView(WKWebView *view);
++[[nodiscard]] NSArray<nw_proxy_config_t> *ProxyConfigurations(
++	const ProxySettings &proxy);
++void SetTransparentBackground(WKWebView *view);
++void WatchInteraction(WKWebView *view, Fn<void()> handler);
++void WatchActivity(
++	WKUserContentController *manager,
++	std::function<void()> handler);
++
++} // namespace Webview
+diff --git a/webview/platform/ios/webview_ios.mm b/webview/platform/ios/webview_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8c493582499c6a47ff0088d0fdc391d36b0d925
+--- /dev/null
++++ b/webview/platform/ios/webview_ios.mm
+@@ -0,0 +1,165 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "webview/platform/ios/webview_ios.h"
++
++#import <UIKit/UIKit.h>
++#import <WebKit/WebKit.h>
++
++@interface WebviewTouchObserver
++	: UIGestureRecognizer<UIGestureRecognizerDelegate> {
++}
++
++- (id) initWithHandler:(Fn<void()>)handler;
++
++@end // @interface WebviewTouchObserver
++
++@implementation WebviewTouchObserver {
++	Fn<void()> _handler;
++}
++
++- (id) initWithHandler:(Fn<void()>)handler {
++	if (self = [super initWithTarget:nil action:nil]) {
++		_handler = std::move(handler);
++		self.delegate = self;
++		self.cancelsTouchesInView = NO;
++		self.delaysTouchesBegan = NO;
++		self.delaysTouchesEnded = NO;
++	}
++	return self;
++}
++
++- (BOOL) gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
++	if (const auto onstack = _handler) {
++		onstack();
++	}
++	return NO;
++}
++
++@end // @implementation WebviewTouchObserver
++
++@interface WebviewActivityObserver : NSObject<WKScriptMessageHandler> {
++}
++
++- (id) initWithHandler:(std::function<void()>)handler;
++
++@end // @interface WebviewActivityObserver
++
++@implementation WebviewActivityObserver {
++	std::function<void()> _handler;
++}
++
++- (id) initWithHandler:(std::function<void()>)handler {
++	if (self = [super init]) {
++		_handler = std::move(handler);
++	}
++	return self;
++}
++
++- (void) userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
++	_handler();
++}
++
++@end // @implementation WebviewActivityObserver
++
++namespace Webview {
++
++void PrepareConfiguration(WKWebViewConfiguration *configuration) {
++	configuration.allowsInlineMediaPlayback = YES;
++	configuration.allowsPictureInPictureMediaPlayback = NO;
++	configuration.dataDetectorTypes = WKDataDetectorTypeNone;
++}
++
++void PrepareView(WKWebView *view) {
++	view.scrollView.contentInsetAdjustmentBehavior
++		= UIScrollViewContentInsetAdjustmentNever;
++	view.allowsLinkPreview = NO;
++}
++
++NSArray<nw_proxy_config_t> *ProxyConfigurations(const ProxySettings &proxy) {
++	if (proxy.type == ProxyType::None) {
++		return @[];
++	}
++	const auto port = std::to_string(proxy.port);
++	const auto endpoint = nw_endpoint_create_host(
++		proxy.host.c_str(),
++		port.c_str());
++	const auto config = (proxy.type == ProxyType::Socks5)
++		? nw_proxy_config_create_socksv5(endpoint)
++		: nw_proxy_config_create_http_connect(endpoint, nil);
++	if (!proxy.user.empty() || !proxy.password.empty()) {
++		nw_proxy_config_set_username_and_password(
++			config,
++			proxy.user.c_str(),
++			proxy.password.c_str());
++	}
++	NSArray<nw_proxy_config_t> *result = @[config];
++	nw_release(config);
++	nw_release(endpoint);
++	return result;
++}
++
++void SetTransparentBackground(WKWebView *view) {
++	view.opaque = NO;
++	view.backgroundColor = [UIColor clearColor];
++	view.scrollView.backgroundColor = [UIColor clearColor];
++	view.underPageBackgroundColor = [UIColor clearColor];
++}
++
++void WatchInteraction(WKWebView *view, Fn<void()> handler) {
++	for (UIGestureRecognizer *recognizer in view.gestureRecognizers) {
++		if ([recognizer isKindOfClass:[WebviewTouchObserver class]]) {
++			[view removeGestureRecognizer:recognizer];
++			break;
++		}
++	}
++	if (handler) {
++		const auto observer = [[WebviewTouchObserver alloc]
++			initWithHandler:std::move(handler)];
++		[view addGestureRecognizer:observer];
++		[observer release];
++	}
++}
++
++void WatchActivity(
++		WKUserContentController *manager,
++		std::function<void()> handler) {
++	if (!handler) {
++		return;
++	}
++	WKContentWorld *world = [WKContentWorld worldWithName:@"activity"];
++	const auto observer = [[WebviewActivityObserver alloc]
++		initWithHandler:std::move(handler)];
++	[manager
++		addScriptMessageHandler:observer
++		contentWorld:world
++		name:@"activity"];
++	[observer release];
++	const auto script = [[WKUserScript alloc]
++		initWithSource:@R"((function() {
++	let last = 0;
++	const report = (e) => {
++		const now = Date.now();
++		if (e.isTrusted && now - last >= 1000) {
++			last = now;
++			window.webkit.messageHandlers.activity.postMessage(0);
++		}
++	};
++	for (const type of ['touchmove', 'touchend', 'keydown']) {
++		window.addEventListener(type, report, {
++			capture: true,
++			passive: true
++		});
++	}
++})();)"
++		injectionTime:WKUserScriptInjectionTimeAtDocumentStart
++		forMainFrameOnly:NO
++		inContentWorld:world];
++	[manager addUserScript:script];
++	[script release];
++}
++
++} // namespace Webview
+diff --git a/webview/platform/mac/webview_mac.mm b/webview/platform/mac/webview_mac.mm
+index e36bc908e9be06c391ca90305fe72e2d7956d0dc..5d9205756eb3de4f259bd8473352b905c2c1b5fd 100644
+--- a/webview/platform/mac/webview_mac.mm
++++ b/webview/platform/mac/webview_mac.mm
+@@ -20,10 +20,13 @@
+ #include <rpl/rpl.h>
+ 
+ #include <QtCore/QUrl>
+-#include <QtGui/QDesktopServices>
+ #include <QtGui/QWindow>
+ #include <QtWidgets/QWidget>
+ 
++#ifdef Q_OS_IOS
++#include "webview/platform/ios/webview_ios.h"
++#endif // Q_OS_IOS
++
+ #import <Foundation/Foundation.h>
+ #import <WebKit/WebKit.h>
+ 
+@@ -206,35 +209,30 @@ void DisableClipboardReading(WKPreferences *preferences) {
+ // WHY: WebKit throws when a media decision handler is released uncalled,
+ // and the popup drops its answer when the panel dies first, so the last
+ // copy of an unanswered decision denies.
+-class PermissionDecision final {
++template <typename Result>
++class Decision final {
+ public:
+-	explicit PermissionDecision(std::function<void(bool)> callback);
+-	~PermissionDecision();
++	explicit Decision(std::function<void(Result)> callback)
++	: _callback(std::move(callback)) {
++	}
++	~Decision() {
++		resolve(Result());
++	}
+ 
+-	void resolve(bool allowed);
++	void resolve(Result result) {
++		if (const auto callback = base::take(_callback)) {
++			callback(std::move(result));
++		}
++	}
+ 
+ private:
+-	std::function<void(bool)> _callback;
++	std::function<void(Result)> _callback;
+ 
+ };
+ 
+-PermissionDecision::PermissionDecision(std::function<void(bool)> callback)
+-: _callback(std::move(callback)) {
+-}
+-
+-PermissionDecision::~PermissionDecision() {
+-	resolve(false);
+-}
+-
+-void PermissionDecision::resolve(bool allowed) {
+-	if (const auto callback = base::take(_callback)) {
+-		callback(allowed);
+-	}
+-}
+-
+ [[nodiscard]] std::function<void(bool)> AnswerOnce(
+ 		std::function<void(bool)> callback) {
+-	const auto decision = std::make_shared<PermissionDecision>(
++	const auto decision = std::make_shared<Decision<bool>>(
+ 		std::move(callback));
+ 	return [=](bool allowed) {
+ 		decision->resolve(allowed);
+@@ -295,6 +293,11 @@ void PermissionDecision::resolve(bool allowed) {
+ }
+ 
+ - (id) initWithMessageHandler:(std::function<void(Webview::Message)>)messageHandler navigationPolicyHandler:(std::function<bool(std::string,bool)>)navigationPolicyHandler navigationStartHandler:(std::function<void()>)navigationStartHandler navigationDoneHandler:(std::function<void(bool)>)navigationDoneHandler dialogHandler:(std::function<Webview::DialogResult(Webview::DialogArgs)>)dialogHandler dataRequested:(std::function<void(id<WKURLSchemeTask>,bool)>)dataRequested permissionRequested:(PermissionRequested)permissionRequested updateStates:(std::function<void()>)updateStates dataDomain:(std::string)dataDomain dataRequestRedirectHost:(std::string)dataRequestRedirectHost restricted:(BOOL)restricted;
++- (void) setAsyncDialogHandler:(Webview::AsyncDialogHandler)handler;
++#ifdef Q_OS_IOS
++- (void) setProxy:(const Webview::ProxySettings &)proxy;
++#endif // Q_OS_IOS
++- (void) showDialog:(Webview::DialogArgs)args done:(std::function<void(Webview::DialogResult)>)done;
+ - (void) userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message;
+ - (void) webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler;
+ - (void) observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context;
+@@ -303,7 +306,9 @@ void PermissionDecision::resolve(bool allowed) {
+ - (void) webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error;
+ - (void) navigationDone:(BOOL)success;
+ - (nullable WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(WKWindowFeatures *)windowFeatures;
++#ifndef Q_OS_IOS
+ - (void) webView:(WKWebView *)webView runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler;
++#endif // !Q_OS_IOS
+ - (void) webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler;
+ - (void) webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL result))completionHandler;
+ - (void) webView:(WKWebView *)webView runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSString *result))completionHandler;
+@@ -332,6 +337,7 @@ void PermissionDecision::resolve(bool allowed) {
+ 	std::function<void()> _navigationStartHandler;
+ 	std::function<void(bool)> _navigationDoneHandler;
+ 	std::function<Webview::DialogResult(Webview::DialogArgs)> _dialogHandler;
++	Webview::AsyncDialogHandler _asyncDialogHandler;
+ 	std::function<void(id<WKURLSchemeTask> task, bool started)> _dataRequested;
+ 	PermissionRequested _permissionRequested;
+ 	std::function<void()> _updateStates;
+@@ -369,6 +375,37 @@ void PermissionDecision::resolve(bool allowed) {
+ 	return self;
+ }
+ 
++#ifdef Q_OS_IOS
++- (void) setProxy:(const Webview::ProxySettings &)proxy {
++	if (!_redirectSession) {
++		return;
++	}
++	NSURLSessionConfiguration *configuration = _redirectSession.configuration;
++	configuration.proxyConfigurations = Webview::ProxyConfigurations(proxy);
++	[_redirectSession invalidateAndCancel];
++	[_redirectSession release];
++	_redirectSession = [[NSURLSession
++		sessionWithConfiguration:configuration
++		delegate:_redirectDelegate
++		delegateQueue:nil] retain];
++}
++#endif // Q_OS_IOS
++
++- (void) setAsyncDialogHandler:(Webview::AsyncDialogHandler)handler {
++	_asyncDialogHandler = std::move(handler);
++}
++
++- (void) showDialog:(Webview::DialogArgs)args done:(std::function<void(Webview::DialogResult)>)done {
++	const auto decision = std::make_shared<Decision<Webview::DialogResult>>(
++		std::move(done));
++	const auto resolve = [=](Webview::DialogResult result) {
++		decision->resolve(std::move(result));
++	};
++	if (!_asyncDialogHandler || !_asyncDialogHandler(args, resolve)) {
++		resolve(_dialogHandler(std::move(args)));
++	}
++}
++
+ - (void) userContentController:(WKUserContentController *)userContentController
+ 	   didReceiveScriptMessage:(WKScriptMessage *)message {
+ 	if (!message.frameInfo.isMainFrame) {
+@@ -403,7 +440,7 @@ void PermissionDecision::resolve(bool allowed) {
+ 	}
+ 	if (newWindow) {
+ 		if (_navigationPolicyHandler && _navigationPolicyHandler(url, true)) {
+-			QDesktopServices::openUrl(QString::fromUtf8(url));
++			Webview::OpenExternalUrl(QString::fromUtf8(url));
+ 		}
+ 		decisionHandler(WKNavigationActionPolicyCancel);
+ 	} else {
+@@ -456,11 +493,12 @@ void PermissionDecision::resolve(bool allowed) {
+ 	NSString *string = [[[navigationAction request] URL] absoluteString];
+ 	const auto url = [string UTF8String];
+ 	if (_navigationPolicyHandler && _navigationPolicyHandler(url, true)) {
+-		QDesktopServices::openUrl(QString::fromUtf8(url));
++		Webview::OpenExternalUrl(QString::fromUtf8(url));
+ 	}
+ 	return nil;
+ }
+ 
++#ifndef Q_OS_IOS
+ - (void) webView:(WKWebView *)webView runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
+ 	if (_restricted) {
+ 		completionHandler(nil);
+@@ -485,6 +523,7 @@ void PermissionDecision::resolve(bool allowed) {
+ 	}];
+ 
+ }
++#endif // !Q_OS_IOS
+ 
+ - (void) webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler {
+ 	if (_restricted) {
+@@ -494,12 +533,15 @@ void PermissionDecision::resolve(bool allowed) {
+ 	auto text = [message UTF8String];
+ 	auto uri = [[[frame request] URL] absoluteString];
+ 	auto url = [uri UTF8String];
+-	const auto result = _dialogHandler(Webview::DialogArgs{
++	void (^handler)(void) = [completionHandler copy];
++	[self showDialog:Webview::DialogArgs{
+ 		.type = Webview::DialogType::Alert,
+ 		.text = text,
+ 		.url = url,
+-	});
+-	completionHandler();
++	} done:[handler](Webview::DialogResult) {
++		handler();
++		[handler release];
++	}];
+ }
+ 
+ - (void) webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL result))completionHandler {
+@@ -510,12 +552,15 @@ void PermissionDecision::resolve(bool allowed) {
+ 	auto text = [message UTF8String];
+ 	auto uri = [[[frame request] URL] absoluteString];
+ 	auto url = [uri UTF8String];
+-	const auto result = _dialogHandler(Webview::DialogArgs{
++	void (^handler)(BOOL) = [completionHandler copy];
++	[self showDialog:Webview::DialogArgs{
+ 		.type = Webview::DialogType::Confirm,
+ 		.text = text,
+ 		.url = url,
+-	});
+-	completionHandler(result.accepted ? YES : NO);
++	} done:[handler](Webview::DialogResult result) {
++		handler(result.accepted ? YES : NO);
++		[handler release];
++	}];
+ }
+ 
+ - (void) webView:(WKWebView *)webView runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSString *result))completionHandler {
+@@ -527,17 +572,18 @@ void PermissionDecision::resolve(bool allowed) {
+ 	auto value = [defaultText UTF8String];
+ 	auto uri = [[[frame request] URL] absoluteString];
+ 	auto url = [uri UTF8String];
+-	const auto result = _dialogHandler(Webview::DialogArgs{
++	void (^handler)(NSString *) = [completionHandler copy];
++	[self showDialog:Webview::DialogArgs{
+ 		.type = Webview::DialogType::Prompt,
+-		.value = value,
++		.value = value ? value : "",
+ 		.text = text,
+ 		.url = url,
+-	});
+-	if (result.accepted) {
+-		completionHandler([NSString stringWithUTF8String:result.text.c_str()]);
+-	} else {
+-		completionHandler(nil);
+-	}
++	} done:[handler](Webview::DialogResult result) {
++		handler(result.accepted
++			? [NSString stringWithUTF8String:result.text.c_str()]
++			: nil);
++		[handler release];
++	}];
+ }
+ 
+ - (void) webView:(WKWebView *)webView requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type decisionHandler:(void (^)(WKPermissionDecision decision))decisionHandler {
+@@ -914,14 +960,17 @@ Instance::Instance(Config config) {
+ 		configuration.allowsAirPlayForMediaPlayback = NO;
+ 		DisableRestrictedEngineFeatures(configuration);
+ 	}
+-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
++#ifdef Q_OS_IOS
++	PrepareConfiguration(configuration);
++#endif // Q_OS_IOS
++#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000 || defined Q_OS_IOS
+ 	if (restricted && config.mode == WindowMode::Hidden) {
+ 		if (@available(macOS 14.0, *)) {
+ 			configuration.preferences.inactiveSchedulingPolicy
+ 				= WKInactiveSchedulingPolicyNone;
+ 		}
+ 	}
+-#endif // __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
++#endif // __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000 || Q_OS_IOS
+ 	DisableClipboardReading(configuration.preferences);
+ 	const auto updateStates = [=] {
+ 		updateHistoryStates();
+@@ -930,6 +979,7 @@ Instance::Instance(Config config) {
+ 		? [RestrictedHandler alloc]
+ 		: [Handler alloc];
+ 	_handler = [handler initWithMessageHandler:config.messageHandler navigationPolicyHandler:config.navigationPolicyHandler navigationStartHandler:config.navigationStartHandler navigationDoneHandler:config.navigationDoneHandler dialogHandler:config.dialogHandler dataRequested:handleDataRequest permissionRequested:handlePermissionRequest updateStates:updateStates dataDomain:_dataDomain dataRequestRedirectHost:std::move(config.dataRequestRedirectHost) restricted:restricted];
++	[_handler setAsyncDialogHandler:std::move(config.asyncDialogHandler)];
+ 	_dataRequestHandler = std::move(config.dataRequestHandler);
+ 	_permissionHandler = std::move(config.permissionHandler);
+ 	[configuration setURLSchemeHandler:_handler forURLScheme:stdToNS(_dataProtocol)];
+@@ -942,7 +992,18 @@ Instance::Instance(Config config) {
+ 			}
+ 		}
+ 	}
++#ifdef Q_OS_IOS
++	configuration.websiteDataStore.proxyConfigurations
++		= ProxyConfigurations(config.proxy);
++	[_handler setProxy:config.proxy];
++	if (config.mode != WindowMode::Hidden) {
++		WatchActivity(_manager, std::move(config.activityHandler));
++	}
++	_webview = [[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration];
++	PrepareView(_webview);
++#else // Q_OS_IOS
+ 	_webview = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
++#endif // Q_OS_IOS
+ 	if (@available(macOS 13.3, *)) {
+ 		_webview.inspectable = debug ? YES : NO;
+ 	}
+@@ -980,10 +1041,7 @@ window.external = {
+ 
+ Instance::~Instance() {
+ 	invalidate_weak_ptrs(this);
+-	if (_eventMonitor) {
+-		[NSEvent removeMonitor:_eventMonitor];
+-		_eventMonitor = nil;
+-	}
++	setInteractionHandler(nullptr);
+ 	base::take(_window);
+ 	base::take(_widget);
+ 	[_manager removeScriptMessageHandlerForName:@"external"];
+@@ -1436,9 +1494,15 @@ void Instance::eval(std::string js) {
+ }
+ 
+ void Instance::focus() {
++#ifdef Q_OS_IOS
++	[_webview becomeFirstResponder];
++#endif // Q_OS_IOS
+ }
+ 
+ void Instance::setInteractionHandler(Fn<void()> handler) {
++#ifdef Q_OS_IOS
++	WatchInteraction(_webview, std::move(handler));
++#else // Q_OS_IOS
+ 	if (_eventMonitor) {
+ 		[NSEvent removeMonitor:_eventMonitor];
+ 		_eventMonitor = nil;
+@@ -1462,6 +1526,7 @@ void Instance::setInteractionHandler(Fn<void()> handler) {
+ 		}
+ 		return event;
+ 	}];
++#endif // Q_OS_IOS
+ }
+ 
+ QWidget *Instance::widget() {
+@@ -1478,10 +1543,14 @@ auto Instance::navigationHistoryState()
+ }
+ 
+ void Instance::setOpaqueBg(QColor opaqueBg) {
++#ifdef Q_OS_IOS
++	SetTransparentBackground(_webview);
++#else // Q_OS_IOS
+ 	if (@available(macOS 12.0, *)) {
+ 		[_webview setValue: @NO forKey: @"drawsBackground"];
+ 		[_webview setUnderPageBackgroundColor:[NSColor clearColor]];
+ 	}
++#endif // Q_OS_IOS
+ }
+ 
+ } // namespace
+diff --git a/webview/webview_dialog.cpp b/webview/webview_dialog.cpp
+index 6357d0b3a5bbdb45efc61e176584f73e307c665b..36b8bfe667b51852f92ae7dc28f7f2eaaf744eab 100644
+--- a/webview/webview_dialog.cpp
++++ b/webview/webview_dialog.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "webview/webview_interface.h"
+ #include "ui/widgets/separate_panel.h"
++#ifdef DESKTOP_APP_MOBILE
++#include "webview/webview_dialog_mobile.h"
++#endif // DESKTOP_APP_MOBILE
+ #include "ui/widgets/labels.h"
+ #include "ui/widgets/fields/input_field.h"
+ #include "ui/widgets/buttons.h"
+@@ -45,7 +48,8 @@ std::vector<Fn<void()>> BlockingPopupFinishCallbacks;
+ struct AsyncPopupState {
+ 	PopupResult result;
+ 	Fn<void(PopupResult)> done;
+-	base::unique_qptr<Ui::SeparatePanel> widget;
++	base::unique_qptr<Ui::RpWidget> widget;
++	Fn<void()> hide;
+ 	bool closeRequested = false;
+ 	bool finished = false;
+ };
+@@ -93,6 +97,7 @@ struct AsyncPopupState {
+ 	return (++PopupsShownQuickly > kPopupsQuicklyLimit);
+ }
+ 
++#ifndef DESKTOP_APP_MOBILE
+ [[nodiscard]] base::unique_qptr<Ui::SeparatePanel> CreatePopupPanel(
+ 		const PopupArgs &args,
+ 		QWidget *parent,
+@@ -241,6 +246,7 @@ struct AsyncPopupState {
+ 	raw->showInner(std::move(layout));
+ 	return panel;
+ }
++#endif // !DESKTOP_APP_MOBILE
+ 
+ void FlushBlockingPopupFinishCallbacks() {
+ 	if (InBlockingPopupLoop || BlockingPopupFinishCallbacks.empty()) {
+@@ -321,7 +327,7 @@ PopupResult ShowBlockingPopup(PopupArgs &&args) {
+ 
+ 	QEventLoop loop;
+ 	auto running = true;
+-	auto widget = base::unique_qptr<Ui::SeparatePanel>();
++	auto widget = base::unique_qptr<Ui::RpWidget>();
+ 	const auto finish = [&] {
+ 		if (running) {
+ 			running = false;
+@@ -332,7 +338,11 @@ PopupResult ShowBlockingPopup(PopupArgs &&args) {
+ 	Ui::Integration::Instance().forcePopupMenuHideRequests(
+ 	) | rpl::on_next([&] {
+ 		if (widget) {
+-			widget->hideForStacking();
++#ifdef DESKTOP_APP_MOBILE
++			widget->hide();
++#else // DESKTOP_APP_MOBILE
++			static_cast<Ui::SeparatePanel*>(widget.get())->hideForStacking();
++#endif // DESKTOP_APP_MOBILE
+ 		}
+ 		finish();
+ 	}, lifetime);
+@@ -340,10 +350,16 @@ PopupResult ShowBlockingPopup(PopupArgs &&args) {
+ 		if (!running) {
+ 			return;
+ 		}
+-		widget = CreatePopupPanel(args, args.parent, true, &result);
+-		const auto raw = widget.get();
++#ifdef DESKTOP_APP_MOBILE
++		widget = ShowMobilePopup(args, &result, finish).widget;
++		QObject::connect(widget.get(), &QObject::destroyed, finish);
++#else // DESKTOP_APP_MOBILE
++		auto panel = CreatePopupPanel(args, args.parent, true, &result);
++		const auto raw = panel.get();
++		widget = std::move(panel);
+ 		QObject::connect(raw, &QObject::destroyed, finish);
+ 		raw->closeEvents() | rpl::on_next(finish, raw->lifetime());
++#endif // DESKTOP_APP_MOBILE
+ 	});
+ 	loop.exec(QEventLoop::DialogExec);
+ 	widget = nullptr;
+@@ -395,27 +411,47 @@ Fn<void()> ShowPopupAsync(
+ 			FinishAsyncPopup(state, false);
+ 			return;
+ 		}
+-		state->widget = CreatePopupPanel(
++#ifdef DESKTOP_APP_MOBILE
++		auto mobile = ShowMobilePopup(popup, &state->result, [state] {
++			FinishAsyncPopup(state, true);
++		});
++		const auto raw = mobile.widget.get();
++		if (parent) {
++			QObject::connect(
++				parent.data(),
++				&QObject::destroyed,
++				raw,
++				&QObject::deleteLater);
++		}
++		state->widget = std::move(mobile.widget);
++		state->hide = std::move(mobile.hide);
++#else // DESKTOP_APP_MOBILE
++		auto panel = CreatePopupPanel(
+ 			popup,
+ 			parent.data(),
+ 			modal,
+ 			&state->result);
+-		const auto raw = state->widget.get();
+-		QObject::connect(raw, &QObject::destroyed, [state] {
+-			FinishAsyncPopup(state, false);
+-		});
++		const auto raw = panel.get();
++		state->widget = std::move(panel);
++		state->hide = [=] {
++			raw->hideGetDuration();
++		};
+ 		raw->closeEvents(
+ 		) | rpl::on_next([state] {
+ 			FinishAsyncPopup(state, true);
+ 		}, raw->lifetime());
++#endif // DESKTOP_APP_MOBILE
++		QObject::connect(raw, &QObject::destroyed, [state] {
++			FinishAsyncPopup(state, false);
++		});
+ 		if (state->closeRequested) {
+-			raw->hideGetDuration();
++			state->hide();
+ 		}
+ 	});
+ 	return [weak = std::weak_ptr(state)] {
+ 		if (const auto state = weak.lock()) {
+ 			if (state->widget) {
+-				state->widget->hideGetDuration();
++				state->hide();
+ 			} else {
+ 				state->closeRequested = true;
+ 			}
+diff --git a/webview/webview_dialog_mobile.cpp b/webview/webview_dialog_mobile.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ecbc3626c13527df53461949c78d9bf881681832
+--- /dev/null
++++ b/webview/webview_dialog_mobile.cpp
+@@ -0,0 +1,150 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "webview/webview_dialog_mobile.h"
++
++#include <rpl/rpl.h>
++#include <range/v3/all.hpp>
++#include <crl/crl.h>
++#include <crl/crl_on_main.h>
++
++#include "base/basic_types.h"
++#include "base/variant.h"
++#include "base/weak_ptr.h"
++#include "base/weak_qptr.h"
++#include "ui/integration.h"
++#include "ui/layers/generic_box.h"
++#include "ui/layers/layer_manager.h"
++#include "ui/qt_object_factory.h"
++#include "ui/rp_widget.h"
++#include "ui/widgets/buttons.h"
++#include "ui/widgets/fields/input_field.h"
++#include "ui/widgets/labels.h"
++#include "styles/style_layers.h"
++#include "styles/style_widgets.h"
++
++#include <QtCore/QPointer>
++#include <QtGui/QGuiApplication>
++#include <QtGui/QScreen>
++
++namespace Webview {
++namespace {
++
++class PopupHost final : public Ui::RpWidget {
++public:
++	explicit PopupHost(Fn<void()> closed);
++
++	[[nodiscard]] Ui::LayerManager &layers() {
++		return _layers;
++	}
++
++private:
++	void focusInEvent(QFocusEvent *e) override;
++
++	Ui::LayerManager _layers;
++
++};
++
++PopupHost::PopupHost(Fn<void()> closed)
++: RpWidget(nullptr)
++, _layers(this) {
++	setWindowFlags(Qt::Window
++		| Qt::FramelessWindowHint
++		| Qt::NoDropShadowWindowHint
++		| Qt::ExpandedClientAreaHint);
++	setAttribute(Qt::WA_NoSystemBackground);
++	setAttribute(Qt::WA_TranslucentBackground);
++	setGeometry(QGuiApplication::primaryScreen()->geometry());
++	_layers.setHideByBackgroundClick(true);
++	_layers.layerShownValue(
++	) | rpl::skip(1) | rpl::filter(
++		!rpl::mappers::_1
++	) | rpl::on_next(closed, lifetime());
++}
++
++void PopupHost::focusInEvent(QFocusEvent *e) {
++	_layers.setFocus();
++}
++
++void FillPopupBox(
++		not_null<Ui::GenericBox*> box,
++		const PopupArgs &args,
++		not_null<PopupResult*> result) {
++	if (!args.title.isEmpty()) {
++		box->setTitle(rpl::single(args.title));
++	}
++	box->addRow(
++		object_ptr<Ui::FlatLabel>(box, rpl::single(args.text), st::boxLabel),
++		(args.title.isEmpty() ? st::boxPadding : st::boxRowPadding));
++	const auto input = args.value
++		? box->addRow(object_ptr<Ui::InputField>(
++			box,
++			st::defaultInputField,
++			rpl::single(QString()),
++			*args.value))
++		: nullptr;
++	const auto finish = [=](std::optional<QString> id) {
++		if (id) {
++			result->id = id;
++		}
++		if (input) {
++			result->value = input->getLastText();
++		}
++		box->closeBox();
++	};
++	if (input) {
++		box->setFocusCallback([=] {
++			input->setFocusFast();
++		});
++		input->submits() | rpl::on_next([=] {
++			finish(std::nullopt);
++		}, input->lifetime());
++	}
++	const auto integration = &Ui::Integration::Instance();
++	for (const auto &descriptor : args.buttons) {
++		using Type = PopupArgs::Button::Type;
++		const auto text = [&] {
++			switch (descriptor.type) {
++			case Type::Default: return descriptor.text;
++			case Type::Ok: return integration->phraseButtonOk();
++			case Type::Close: return integration->phraseButtonClose();
++			case Type::Cancel: return integration->phraseButtonCancel();
++			case Type::Destructive: return descriptor.text;
++			}
++			Unexpected("Button type in webview popup.");
++		}();
++		box->addButton(
++			rpl::single(text),
++			[=, id = descriptor.id] { finish(id); },
++			((descriptor.type == Type::Destructive)
++				? st::attentionBoxButton
++				: st::defaultBoxButton));
++	}
++}
++
++} // namespace
++
++MobilePopup ShowMobilePopup(
++		const PopupArgs &args,
++		not_null<PopupResult*> result,
++		Fn<void()> closed) {
++	auto host = base::make_unique_q<PopupHost>(std::move(closed));
++	const auto raw = host.get();
++	raw->showMaximized();
++	raw->activateWindow();
++	raw->layers().showBox(
++		Box([&](not_null<Ui::GenericBox*> box) {
++			FillPopupBox(box, args, result);
++		}));
++	return {
++		.widget = std::move(host),
++		.hide = crl::guard(raw, [=] {
++			raw->layers().hideAll();
++		}),
++	};
++}
++
++} // namespace Webview
+diff --git a/webview/webview_dialog_mobile.h b/webview/webview_dialog_mobile.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b75d604e6ba4483fe8ecdc757c03e6dbb4b2dfdb
+--- /dev/null
++++ b/webview/webview_dialog_mobile.h
+@@ -0,0 +1,28 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "base/unique_qptr.h"
++#include "webview/webview_dialog.h"
++
++namespace Ui {
++class RpWidget;
++} // namespace Ui
++
++namespace Webview {
++
++struct MobilePopup {
++	base::unique_qptr<Ui::RpWidget> widget;
++	Fn<void()> hide;
++};
++
++[[nodiscard]] MobilePopup ShowMobilePopup(
++	const PopupArgs &args,
++	not_null<PopupResult*> result,
++	Fn<void()> closed);
++
++} // namespace Webview
+diff --git a/webview/webview_embed.cpp b/webview/webview_embed.cpp
+index ed5c911d6f9c7ef9dff2e639062adbf45e19f4ba..8a553107c9319f96b1d9c0b053597b4f41fab6cb 100644
+--- a/webview/webview_embed.cpp
++++ b/webview/webview_embed.cpp
+@@ -20,7 +20,9 @@
+ #include <QtCore/QJsonDocument>
+ #include <QtCore/QTemporaryDir>
+ #include <QtCore/QUrl>
++#include <QtGui/QDesktopServices>
+ #include <QtGui/QWindow>
++#include <QtWidgets/QApplication>
+ #include <QtWidgets/QWidget>
+ 
+ #include <charconv>
+@@ -42,6 +44,26 @@ base::options::toggle OptionWebviewLegacyEdge({
+ 	.restartRequired = true,
+ });
+ 
++std::function<ProxySettings()> ProxyProvider;
++std::function<void()> ActivityHandler;
++std::function<bool(const QUrl &url)> ExternalUrlFilter;
++
++void NotifyActivity() {
++	if (ActivityHandler) {
++		base::Integration::Instance().enterFromEventLoop([] {
++			ActivityHandler();
++		});
++	}
++}
++
++void ClosePopups() {
++	while (const auto popup = QApplication::activePopupWidget()) {
++		if (!popup->close()) {
++			break;
++		}
++	}
++}
++
+ struct RestrictedContent {
+ 	QByteArray policy;
+ 	QByteArray script;
+@@ -188,10 +210,17 @@ bool Window::createWebView(QWidget *parent, const WindowConfig &config) {
+ 		.restrictedOrigin = config.restrictedOrigin.toStdString(),
+ 		.restrictedContentSecurityPolicy
+ 			= restrictedContent.policy.toStdString(),
++		.proxy = ((!restricted && ProxyProvider)
++			? ProxyProvider()
++			: ProxySettings()),
++		.activityHandler = NotifyActivity,
+ 	});
+ 	if (_webview && restricted) {
+ 		_webview->initAllFrames(restrictedContent.script.toStdString());
+ 	}
++	if (_webview && ::Platform::IsMobile()) {
++		setInteractionHandler(nullptr);
++	}
+ 	return (_webview != nullptr);
+ }
+ 
+@@ -320,9 +349,15 @@ void Window::setInteractionHandler(Fn<void()> handler) {
+ 	_interactionHandler = std::move(handler);
+ 	if (_webview) {
+ 		_webview->setInteractionHandler([=] {
+-			if (_interactionHandler) {
++			if (_interactionHandler || ::Platform::IsMobile()) {
+ 				base::Integration::Instance().enterFromEventLoop([&] {
+-					_interactionHandler();
++					if (::Platform::IsMobile()) {
++						NotifyActivity();
++						ClosePopups();
++					}
++					if (_interactionHandler) {
++						_interactionHandler();
++					}
+ 				});
+ 			}
+ 		});
+@@ -519,13 +554,18 @@ AsyncDialogHandler Window::asyncDialogHandler() const {
+ 	return [=](
+ 			DialogArgs args,
+ 			std::function<void(DialogResult)> done) {
+-		if (!_asyncDialogHandler) {
++		if (!_asyncDialogHandler && !::Platform::IsMobile()) {
+ 			return false;
+ 		}
+ 		auto result = false;
+ 		base::Integration::Instance().enterFromEventLoop([&] {
+ 			args.parent = widget();
+-			result = _asyncDialogHandler(std::move(args), std::move(done));
++			if (_asyncDialogHandler) {
++				result = _asyncDialogHandler(std::move(args), std::move(done));
++			} else {
++				DefaultDialogHandlerAsync(std::move(args), std::move(done));
++				result = true;
++			}
+ 		});
+ 		return result;
+ 	};
+@@ -551,6 +591,24 @@ Fn<DataResult(DataRequest)> Window::dataRequestHandler() const {
+ 	};
+ }
+ 
++void SetProxyProvider(std::function<ProxySettings()> provider) {
++	ProxyProvider = std::move(provider);
++}
++
++void SetActivityHandler(std::function<void()> handler) {
++	ActivityHandler = std::move(handler);
++}
++
++void SetExternalUrlFilter(std::function<bool(const QUrl &url)> filter) {
++	ExternalUrlFilter = std::move(filter);
++}
++
++void OpenExternalUrl(const QUrl &url) {
++	if (!ExternalUrlFilter || ExternalUrlFilter(url)) {
++		QDesktopServices::openUrl(url);
++	}
++}
++
+ void ParseRangeHeaderFor(DataRequest &request, std::string_view header) {
+ 	const auto unsupported = [&] {
+ 		LOG(("Unsupported range header: ")
+diff --git a/webview/webview_interface.h b/webview/webview_interface.h
+index 2d51ef43ff36e1dcccbb9332fbc17718d04f08ad..6b0fe65d67fb1c97cd29786665d91e7bbcdb2952 100644
+--- a/webview/webview_interface.h
++++ b/webview/webview_interface.h
+@@ -24,6 +24,7 @@
+ 
+ // Inspired by https://github.com/webview/webview.
+ 
++class QUrl;
+ class QWidget;
+ 
+ namespace Webview {
+@@ -164,6 +165,20 @@ struct Message {
+ 	std::string sourceUrl;
+ };
+ 
++enum class ProxyType {
++	None,
++	Socks5,
++	Http,
++};
++
++struct ProxySettings {
++	ProxyType type = ProxyType::None;
++	std::string host;
++	std::string user;
++	std::string password;
++	int port = 0;
++};
++
+ struct Config {
+ 	QWidget *parent = nullptr;
+ 	QColor opaqueBg;
+@@ -192,6 +207,8 @@ struct Config {
+ 	std::string shellMessageToken;
+ 	std::string restrictedOrigin;
+ 	std::string restrictedContentSecurityPolicy;
++	ProxySettings proxy;
++	std::function<void()> activityHandler;
+ };
+ 
+ struct Available {
+@@ -200,7 +217,6 @@ struct Available {
+ 		NoWebview2,
+ 		NoWebKitGTK,
+ 		OldWindows,
+-		NotSupported,
+ 	};
+ 	Error error = Error::None;
+ 	bool customSchemeRequests = false;
+@@ -209,6 +225,12 @@ struct Available {
+ 	std::string details;
+ };
+ 
++void SetProxyProvider(std::function<ProxySettings()> provider);
++void SetActivityHandler(std::function<void()> handler);
++
++void SetExternalUrlFilter(std::function<bool(const QUrl &url)> filter);
++void OpenExternalUrl(const QUrl &url);
++
+ void ParseRangeHeaderFor(DataRequest &request, std::string_view header);
+ 
+ [[nodiscard]] Available Availability();

@@ -78,6 +78,8 @@ cmake --build ..\out --config Debug --parallel --target Telegram
 
 build as upstream describes. for linux that's the docker build environment from `prepare/linux.sh`, with the `-D` options above appended to the `build.sh` command. for macos, pass them to `./configure.sh`.
 
+for iphone and the android port, see [mobile](mobile.md).
+
 ## running a dev build safely
 
 a dev build is a real client on a real account. set it up so a bug can't hurt an account you care about:
