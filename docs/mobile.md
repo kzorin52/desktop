@@ -134,15 +134,16 @@ system callbacks have to be moved to the main thread. `EnterFromSystem` in `help
 - scripts have smaller limits, pause in the background, and can't run programs or reach files outside their own folder.
 - ordinary download links in web views do nothing. a mini app's own download request works.
 - an open system screen, like a document, keeps tele unlocked until the phone locks.
+- screen sharing in a call shows only tele itself. sharing the whole phone needs a broadcast upload extension, which has to be signed separately.
 - one unexplained case: sound stayed silent in both directions after screen sharing stopped in a video call. it didn't happen again in five tries.
 
 ## not checked yet
 
-most features were tested in the simulator with demo data. treat these as unknown:
+most features were tested in the simulator with demo data. on a real iphone, everyday use, scrolling, animations, calls and sharing tele's own screen in a call work. treat these as unknown:
 
 - **android:** no ndk build was ever made. 256 shared files passed a syntax check with android's defines, using linux qt headers.
 - **macos and windows:** not built since the mobile changes. linux builds.
-- **real iphone:** cameras, bluetooth, the earpiece, the system call screen, screen sharing, lock screen controls, picture in picture, haptics, voiceover, and wallet keys behind face id.
+- **real iphone, not confirmed one by one:** bluetooth, the earpiece, the system call screen, lock screen controls, picture in picture, haptics, voiceover, and wallet keys behind face id.
 - **real push:** only simulated pushes were tested. the app has to be signed with the push entitlement from `tele.entitlements`.
 - **real account:** uploads, group calls and live streams, map tiles, and reconnecting after a long time in the background.
 - **on-device translation:** never run; it's off in the simulator.

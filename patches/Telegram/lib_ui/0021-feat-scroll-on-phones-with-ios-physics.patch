@@ -1,0 +1,2258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Mon, 28 Dec 2026 17:59:18 +0300
+Subject: [PATCH] feat: scroll on phones with ios physics
+
+---
+ CMakeLists.txt                        |   8 +
+ ui/platform/ios/ui_touch_clock_ios.mm | 169 ++++++++++++++
+ ui/platform/ui_platform_touch_clock.h |  27 +++
+ ui/ui_touch_area.cpp                  | 125 ++++++++++
+ ui/ui_touch_area.h                    |  41 ++++
+ ui/ui_touch_input.cpp                 | 105 +--------
+ ui/ui_touch_input.h                   |  30 +--
+ ui/ui_touch_kinetics.cpp              | 323 +++++++++++++++++++++++++
+ ui/ui_touch_kinetics.h                | 102 ++++++++
+ ui/ui_touch_scroller.cpp              | 325 ++++++++++++++++++++++++++
+ ui/ui_touch_scroller.h                |  75 ++++++
+ ui/widgets/elastic_scroll.cpp         | 272 ++++++++++++++-------
+ ui/widgets/elastic_scroll.h           |  14 +-
+ ui/widgets/scroll_area.cpp            | 113 ++++++---
+ ui/widgets/scroll_area.h              |  11 +-
+ 15 files changed, 1489 insertions(+), 251 deletions(-)
+ create mode 100644 ui/platform/ios/ui_touch_clock_ios.mm
+ create mode 100644 ui/platform/ui_platform_touch_clock.h
+ create mode 100644 ui/ui_touch_area.cpp
+ create mode 100644 ui/ui_touch_area.h
+ create mode 100644 ui/ui_touch_kinetics.cpp
+ create mode 100644 ui/ui_touch_kinetics.h
+ create mode 100644 ui/ui_touch_scroller.cpp
+ create mode 100644 ui/ui_touch_scroller.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 62a916e8c73d11ced59aeb712832f295708fefb8..59b07b584e65b2fa5654d227cf8f4fdc538c7ef4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -141,6 +141,7 @@ PRIVATE
+     ui/platform/mac/ui_window_title_mac.mm
+     ui/platform/mac/ui_utility_mac.h
+     ui/platform/mac/ui_utility_mac.mm
++    ui/platform/ios/ui_touch_clock_ios.mm
+     ui/platform/ios/ui_utility_ios.mm
+     ui/platform/ios/ui_window_insets_ios.mm
+     ui/platform/mobile/ui_text_input_mobile.cpp
+@@ -163,6 +164,7 @@ PRIVATE
+     ui/platform/win/ui_windows_native_event_filter.h
+     ui/platform/win/ui_utility_win.cpp
+     ui/platform/win/ui_utility_win.h
++    ui/platform/ui_platform_touch_clock.h
+     ui/platform/ui_platform_window_title.cpp
+     ui/platform/ui_platform_window_title.h
+     ui/platform/ui_platform_window.cpp
+@@ -363,8 +365,14 @@ PRIVATE
+     ui/ui_rpl_filter.h
+     ui/ui_touch_forward.cpp
+     ui/ui_touch_forward.h
++    ui/ui_touch_area.cpp
++    ui/ui_touch_area.h
+     ui/ui_touch_input.cpp
+     ui/ui_touch_input.h
++    ui/ui_touch_kinetics.cpp
++    ui/ui_touch_kinetics.h
++    ui/ui_touch_scroller.cpp
++    ui/ui_touch_scroller.h
+     ui/ui_utility.cpp
+     ui/ui_fixed.h
+     ui/ui_utility.h
+diff --git a/ui/platform/ios/ui_touch_clock_ios.mm b/ui/platform/ios/ui_touch_clock_ios.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fcbc65a4070eff76349da3e10c029da4c066f30
+--- /dev/null
++++ b/ui/platform/ios/ui_touch_clock_ios.mm
+@@ -0,0 +1,169 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "ui/platform/ui_platform_touch_clock.h"
++
++#include <QtCore/QtGlobal>
++
++#include <QuartzCore/QuartzCore.h>
++#include <UIKit/UIKit.h>
++#include <UIKit/UIGestureRecognizerSubclass.h>
++
++#include <algorithm>
++#include <cmath>
++
++namespace {
++
++constexpr auto kDefaultInterval = 1. / 60.;
++constexpr auto kDeliveryLimit = 100.;
++
++CFTimeInterval LastFrame = 0.;
++CFTimeInterval LastInterval = kDefaultInterval;
++CFTimeInterval LastLanding = 0.;
++NSTimeInterval LastTouch = 0.;
++auto FrameClockUsers = 0;
++
++} // namespace
++
++@interface TeleFrameClock : NSObject
++- (void)tick:(CADisplayLink*)link;
++@end // @interface TeleFrameClock
++
++@implementation TeleFrameClock
++
++- (void)tick:(CADisplayLink*)link {
++	LastFrame = link.timestamp;
++	LastInterval = link.targetTimestamp - link.timestamp;
++}
++
++@end // @implementation TeleFrameClock
++
++@interface TeleTouchClock : UIGestureRecognizer
++@end // @interface TeleTouchClock
++
++@implementation TeleTouchClock
++
++- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
++	LastTouch = event.timestamp;
++	LastLanding = CACurrentMediaTime();
++}
++
++- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
++	LastTouch = event.timestamp;
++}
++
++- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
++	LastTouch = event.timestamp;
++	[self finishAfter:touches withEvent:event];
++}
++
++- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
++	[self finishAfter:touches withEvent:event];
++}
++
++- (void)finishAfter:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
++	for (UITouch *touch in [event touchesForGestureRecognizer:self]) {
++		if (![touches containsObject:touch]) {
++			return;
++		}
++	}
++	self.state = UIGestureRecognizerStateFailed;
++}
++
++- (BOOL)canPreventGestureRecognizer:(UIGestureRecognizer*)recognizer {
++	return NO;
++}
++
++- (BOOL)canBePreventedByGestureRecognizer:(UIGestureRecognizer*)recognizer {
++	return NO;
++}
++
++@end // @implementation TeleTouchClock
++
++namespace Ui::Platform {
++namespace {
++
++[[nodiscard]] CADisplayLink *DisplayLink() {
++	static const auto result = [] {
++		const auto target = [[TeleFrameClock alloc] init];
++		const auto link = [[CADisplayLink
++			displayLinkWithTarget:target
++			selector:@selector(tick:)] retain];
++		const auto rate = float([UIScreen mainScreen].maximumFramesPerSecond);
++		link.preferredFrameRateRange = CAFrameRateRangeMake(
++			std::min(80.f, rate),
++			rate,
++			rate);
++		link.paused = YES;
++		[link
++			addToRunLoop:[NSRunLoop mainRunLoop]
++			forMode:NSRunLoopCommonModes];
++		[target release];
++		return link;
++	}();
++	return result;
++}
++
++[[nodiscard]] bool Tracked(UIWindow *window) {
++	for (UIGestureRecognizer *recognizer in window.gestureRecognizers) {
++		if ([recognizer isKindOfClass:[TeleTouchClock class]]) {
++			return true;
++		}
++	}
++	return false;
++}
++
++} // namespace
++
++void StartFrameClock() {
++	if (!FrameClockUsers++) {
++		DisplayLink().paused = NO;
++	}
++}
++
++void StopFrameClock() {
++	if (!--FrameClockUsers) {
++		DisplayLink().paused = YES;
++	}
++}
++
++FrameTime FrameClock() {
++	const auto passed = CACurrentMediaTime() - LastFrame;
++	const auto frames = std::max(std::floor(passed / LastInterval), 0.);
++	return {
++		.now = (LastFrame + frames * LastInterval) * 1000.,
++		.interval = LastInterval * 1000.,
++	};
++}
++
++void TrackTouchTimes() {
++	for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
++		if (![scene isKindOfClass:[UIWindowScene class]]) {
++			continue;
++		}
++		for (UIWindow *window in static_cast<UIWindowScene*>(scene).windows) {
++			if (!Tracked(window)) {
++				const auto clock = [[TeleTouchClock alloc] init];
++				clock.cancelsTouchesInView = NO;
++				clock.delaysTouchesEnded = NO;
++				[window addGestureRecognizer:clock];
++				[clock release];
++			}
++		}
++	}
++}
++
++float64 ExactTouchTime(ulong timestamp) {
++	const auto exact = LastTouch * 1000.;
++	const auto late = float64(timestamp) - exact;
++	return (std::abs(late) < kDeliveryLimit) ? exact : float64(timestamp);
++}
++
++bool TouchLanding() {
++	return (CACurrentMediaTime() - LastLanding) < (LastInterval / 2.);
++}
++
++} // namespace Ui::Platform
+diff --git a/ui/platform/ui_platform_touch_clock.h b/ui/platform/ui_platform_touch_clock.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..783044414c2fa9b87f6e43d51274cf14de8fba41
+--- /dev/null
++++ b/ui/platform/ui_platform_touch_clock.h
+@@ -0,0 +1,27 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "base/basic_types.h"
++
++namespace Ui::Platform {
++
++struct FrameTime {
++	float64 now = 0.;
++	float64 interval = 0.;
++};
++
++#ifdef Q_OS_IOS
++void StartFrameClock();
++void StopFrameClock();
++[[nodiscard]] FrameTime FrameClock();
++void TrackTouchTimes();
++[[nodiscard]] float64 ExactTouchTime(ulong timestamp);
++[[nodiscard]] bool TouchLanding();
++#endif // Q_OS_IOS
++
++} // namespace Ui::Platform
+diff --git a/ui/ui_touch_area.cpp b/ui/ui_touch_area.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..804a98a311e2208837e45d7849146b9f5430f14c
+--- /dev/null
++++ b/ui/ui_touch_area.cpp
+@@ -0,0 +1,125 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "ui/ui_touch_area.h"
++
++#include "base/qt/qt_common_adapters.h"
++#include "ui/ui_touch_input.h"
++#include "ui/ui_utility.h"
++
++#include <QtGui/QtEvents>
++#include <QtWidgets/QApplication>
++
++namespace Ui {
++
++TouchArea::TouchArea(
++	not_null<QWidget*> widget,
++	TouchScrollerHost &&host,
++	Fn<void(bool)> maybePressing)
++: _widget(widget)
++, _maybePressing(std::move(maybePressing))
++, _scroller(std::move(host))
++, _holdTimer([=] { hold(); }) {
++}
++
++void TouchArea::handle(not_null<QTouchEvent*> e) {
++	switch (e->type()) {
++	case QEvent::TouchBegin: return begin(e);
++	case QEvent::TouchUpdate: return update(e);
++	case QEvent::TouchEnd: return end(e);
++	case QEvent::TouchCancel: return cancel();
++	default: return;
++	}
++}
++
++void TouchArea::begin(not_null<QTouchEvent*> e) {
++	if (_pressed || e->touchPoints().isEmpty()) {
++		return;
++	}
++	const auto weak = base::make_weak(this);
++	_pressed = true;
++	_start = e->touchPoints().front().screenPos().toPoint();
++	_scrolling = _scroller.press(e);
++	if (!weak) {
++		return;
++	} else if (!_scrolling) {
++		_holdTimer.callOnce(QApplication::startDragTime());
++	}
++	_maybePressing(!_scrolling);
++}
++
++void TouchArea::update(not_null<QTouchEvent*> e) {
++	if (!_pressed || e->touchPoints().isEmpty()) {
++		return;
++	}
++	const auto weak = base::make_weak(this);
++	_scroller.track(e);
++	if (!weak || _scrolling) {
++		return;
++	}
++	if ((_scroller.point().toPoint() - _start).manhattanLength()
++		>= QApplication::startDragDistance()) {
++		_holdTimer.cancel();
++		_scrolling = true;
++		_maybePressing(false);
++		if (weak) {
++			_scroller.drag();
++		}
++	}
++}
++
++void TouchArea::end(not_null<QTouchEvent*> e) {
++	if (!_pressed) {
++		return;
++	}
++	const auto weak = base::make_weak(this);
++	_pressed = false;
++	_holdTimer.cancel();
++	if (_scrolling) {
++		_scroller.release(e);
++	} else {
++		tap();
++	}
++	if (weak) {
++		_maybePressing(false);
++	}
++}
++
++void TouchArea::cancel() {
++	const auto weak = base::make_weak(this);
++	_pressed = _scrolling = false;
++	_holdTimer.cancel();
++	_scroller.cancel();
++	if (weak) {
++		_maybePressing(false);
++	}
++}
++
++void TouchArea::hold() {
++	const auto weak = base::make_weak(this);
++	if (SendTouchHold(_widget, _start) && weak) {
++		_pressed = false;
++	}
++}
++
++void TouchArea::tap() {
++	if (!_widget->window()) {
++		return;
++	}
++	const auto weak = base::make_weak(this);
++	const auto start = _start;
++	const auto widget = _widget;
++	const auto send = [&](QEvent::Type type, Qt::MouseButton button) {
++		if (weak) {
++			SendSynteticMouseEvent(widget, type, button, start);
++		}
++	};
++	send(QEvent::MouseMove, Qt::NoButton);
++	send(QEvent::MouseButtonPress, Qt::LeftButton);
++	send(QEvent::MouseButtonRelease, Qt::LeftButton);
++}
++
++} // namespace Ui
+diff --git a/ui/ui_touch_area.h b/ui/ui_touch_area.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..16ff1bb6cacef9a403ee38f6d42bffe5084a847e
+--- /dev/null
++++ b/ui/ui_touch_area.h
+@@ -0,0 +1,41 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "base/timer.h"
++#include "ui/ui_touch_scroller.h"
++
++namespace Ui {
++
++class TouchArea final : public base::has_weak_ptr {
++public:
++	TouchArea(
++		not_null<QWidget*> widget,
++		TouchScrollerHost &&host,
++		Fn<void(bool)> maybePressing);
++
++	void handle(not_null<QTouchEvent*> e);
++
++private:
++	void begin(not_null<QTouchEvent*> e);
++	void update(not_null<QTouchEvent*> e);
++	void end(not_null<QTouchEvent*> e);
++	void cancel();
++	void hold();
++	void tap();
++
++	const not_null<QWidget*> _widget;
++	const Fn<void(bool)> _maybePressing;
++	TouchScroller _scroller;
++	base::Timer _holdTimer;
++	QPoint _start;
++	bool _pressed = false;
++	bool _scrolling = false;
++
++};
++
++} // namespace Ui
+diff --git a/ui/ui_touch_input.cpp b/ui/ui_touch_input.cpp
+index 18a8526038f997c5aa7e9be4f428177107a20bb8..b865b189ada6868fd3545dbac064049717bf4d6b 100644
+--- a/ui/ui_touch_input.cpp
++++ b/ui/ui_touch_input.cpp
+@@ -11,10 +11,8 @@
+ #include "base/qt/qt_common_adapters.h"
+ #include "base/unique_qptr.h"
+ #include "base/weak_qptr.h"
+-#include "ui/widgets/scroll_area.h"
+ #include "ui/abstract_button.h"
+ #include "ui/rp_widget.h"
+-#include "ui/ui_phone_mode.h"
+ 
+ #include <QtGui/QtEvents>
+ #include <QtGui/QWindow>
+@@ -25,16 +23,6 @@
+ namespace Ui {
+ namespace {
+ 
+-constexpr auto kPhoneFlickLimit = 8000;
+-constexpr auto kPhoneFlingInterval = crl::time(8);
+-constexpr auto kFrameFallback = crl::time(100);
+-constexpr auto kFrameMinimum = crl::time(4);
+-constexpr auto kPhoneFlingMinimum = 24;
+-constexpr auto kPhoneSpeedLifetime = crl::time(60);
+-constexpr auto kPhoneSpeedDecay = 500.;
+-constexpr auto kDesktopFlingInterval = crl::time(15);
+-constexpr auto kDesktopCatchDelay = crl::time(40);
+-constexpr auto kDesktopOverscrollMultiplier = 2;
+ constexpr auto kPhoneBandCoefficient = 0.55;
+ constexpr auto kPhoneBandLimit = 0.95;
+ constexpr auto kDirectionStart = 2.;
+@@ -81,14 +69,6 @@ constexpr auto kVelocityWindow = ulong(80);
+ 
+ } // namespace
+ 
+-int TouchFlickLimit() {
+-	return PhoneMode() ? kPhoneFlickLimit : kMaxScrollFlick;
+-}
+-
+-int TouchOverscrollMultiplier() {
+-	return PhoneMode() ? 1 : kDesktopOverscrollMultiplier;
+-}
+-
+ float64 TouchBand(float64 distance, float64 size) {
+ 	return TouchBand(distance, size, kPhoneBandCoefficient);
+ }
+@@ -98,48 +78,12 @@ float64 TouchBand(float64 distance, float64 size, float64 coefficient) {
+ 	return full * (1. - 1. / (distance * coefficient / full + 1.));
+ }
+ 
+-float64 TouchBandInverse(float64 shift, int size) {
+-	const auto full = float64(std::max(size, 1));
++float64 TouchBandInverse(float64 shift, float64 size) {
++	const auto full = std::max(size, 1.);
+ 	const auto part = std::min(shift / full, kPhoneBandLimit);
+ 	return (full / kPhoneBandCoefficient) * part / (1. - part);
+ }
+ 
+-crl::time TouchCatchDelay() {
+-	return PhoneMode() ? crl::time(0) : kDesktopCatchDelay;
+-}
+-
+-QPoint TouchDecelerated(QPoint speed, int elapsed) {
+-	const auto left = std::exp(-elapsed / kPhoneSpeedDecay);
+-	return QPoint(int(speed.x() * left), int(speed.y() * left));
+-}
+-
+-QPoint TouchReleaseSpeed(QPoint speed, crl::time measuredAt) {
+-	return (PhoneMode() && (crl::now() - measuredAt > kPhoneSpeedLifetime))
+-		? QPoint()
+-		: speed;
+-}
+-
+-bool TouchFlingStep(QPoint speed, int *elapsed, QPoint *delta) {
+-	if (!PhoneMode()) {
+-		return true;
+-	}
+-	const auto main = std::max(std::abs(speed.x()), std::abs(speed.y()));
+-	if (main < kPhoneFlingMinimum) {
+-		*delta = QPoint();
+-		return true;
+-	}
+-	const auto whole = main * int64(*elapsed) / 1000;
+-	if (!whole) {
+-		return false;
+-	}
+-	const auto used = int((whole * 1000 + main - 1) / main);
+-	*elapsed = used;
+-	*delta = QPoint(
+-		int(speed.x() * int64(used) / 1000),
+-		int(speed.y() * int64(used) / 1000));
+-	return true;
+-}
+-
+ std::optional<Qt::Orientation> TouchDirection(QPointF delta) {
+ 	const auto x = std::abs(delta.x());
+ 	const auto y = std::abs(delta.y());
+@@ -194,51 +138,6 @@ void RequestDisplayFrame() {
+ 	}
+ }
+ 
+-TouchFlingTimer::TouchFlingTimer(Fn<void()> callback)
+-: _callback(std::move(callback)) {
+-	_timer.setCallback([=] { frame(); });
+-}
+-
+-void TouchFlingTimer::setCallback(Fn<void()> callback) {
+-	_callback = std::move(callback);
+-}
+-
+-void TouchFlingTimer::start() {
+-#ifdef Q_OS_IOS
+-	_frames.destroy();
+-	_lastFrame = crl::now();
+-	_timer.callEach(kFrameFallback);
+-	crl::on_main_update_requests() | rpl::filter([=] {
+-		if (crl::now() - _lastFrame >= kFrameMinimum) {
+-			return true;
+-		}
+-		RequestDisplayFrame();
+-		return false;
+-	}) | rpl::on_next([=] {
+-		frame();
+-	}, _frames);
+-	RequestDisplayFrame();
+-#else // Q_OS_IOS
+-	_timer.callEach(PhoneMode()
+-		? kPhoneFlingInterval
+-		: kDesktopFlingInterval);
+-#endif // Q_OS_IOS
+-}
+-
+-void TouchFlingTimer::cancel() {
+-	_timer.cancel();
+-	_frames.destroy();
+-}
+-
+-void TouchFlingTimer::frame() {
+-#ifdef Q_OS_IOS
+-	_lastFrame = crl::now();
+-	_timer.callEach(kFrameFallback);
+-	RequestDisplayFrame();
+-#endif // Q_OS_IOS
+-	_callback();
+-}
+-
+ void SendTouchLeave(not_null<QWidget*> widget) {
+ 	auto e = QEvent(QEvent::Leave);
+ 	QCoreApplication::sendEvent(widget, &e);
+diff --git a/ui/ui_touch_input.h b/ui/ui_touch_input.h
+index 7b120b0269dcef1d6a22231dc10872fe3780dc71..8de3579e9225d41ffca02cb03bb567539ddd2962 100644
+--- a/ui/ui_touch_input.h
++++ b/ui/ui_touch_input.h
+@@ -7,9 +7,6 @@
+ #pragma once
+ 
+ #include "base/basic_types.h"
+-#include "base/timer.h"
+-
+-#include <crl/crl_time.h>
+ 
+ #include <QtCore/QPoint>
+ 
+@@ -19,19 +16,12 @@ namespace Ui {
+ 
+ class RpWidget;
+ 
+-[[nodiscard]] int TouchFlickLimit();
+-[[nodiscard]] int TouchOverscrollMultiplier();
+ [[nodiscard]] float64 TouchBand(float64 distance, float64 size);
+ [[nodiscard]] float64 TouchBand(
+ 	float64 distance,
+ 	float64 size,
+ 	float64 coefficient);
+-[[nodiscard]] float64 TouchBandInverse(float64 shift, int size);
+-[[nodiscard]] crl::time TouchCatchDelay();
+-
+-[[nodiscard]] QPoint TouchDecelerated(QPoint speed, int elapsed);
+-[[nodiscard]] QPoint TouchReleaseSpeed(QPoint speed, crl::time measuredAt);
+-[[nodiscard]] bool TouchFlingStep(QPoint speed, int *elapsed, QPoint *delta);
++[[nodiscard]] float64 TouchBandInverse(float64 shift, float64 size);
+ 
+ [[nodiscard]] std::optional<Qt::Orientation> TouchDirection(QPointF delta);
+ 
+@@ -52,24 +42,6 @@ private:
+ 
+ void RequestDisplayFrame();
+ 
+-class TouchFlingTimer final {
+-public:
+-	explicit TouchFlingTimer(Fn<void()> callback = nullptr);
+-
+-	void setCallback(Fn<void()> callback);
+-	void start();
+-	void cancel();
+-
+-private:
+-	void frame();
+-
+-	Fn<void()> _callback;
+-	base::Timer _timer;
+-	crl::time _lastFrame = 0;
+-	rpl::lifetime _frames;
+-
+-};
+-
+ void SendTouchLeave(not_null<QWidget*> widget);
+ [[nodiscard]] bool SendTouchHold(
+ 	not_null<QWidget*> widget,
+diff --git a/ui/ui_touch_kinetics.cpp b/ui/ui_touch_kinetics.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a340ee06af571006c0b2b31e542ea0ce826732b
+--- /dev/null
++++ b/ui/ui_touch_kinetics.cpp
+@@ -0,0 +1,323 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "ui/ui_touch_kinetics.h"
++
++#include "ui/ui_touch_input.h"
++
++#include <algorithm>
++#include <cmath>
++
++namespace Ui {
++namespace {
++
++constexpr auto kGlideLeft = 0.998;
++constexpr auto kGlideReach = kGlideLeft / (1. - kGlideLeft);
++constexpr auto kReturnDecay = 0.01005;
++constexpr auto kSampleMinimum = 1.;
++constexpr auto kSampleShare = 0.2;
++constexpr auto kReleaseShare = 0.25;
++constexpr auto kRestTime = 100.;
++constexpr auto kGlideMinimum = 0.25;
++constexpr auto kStopSpeed = 0.01;
++constexpr auto kStopDistance = 0.5;
++constexpr auto kFlickMinimum = 0.6;
++constexpr auto kFlickHold = 0.13;
++constexpr auto kFlickTimeout = 1000.;
++constexpr auto kFlicksForBuildUp = 3;
++constexpr auto kFlickDistance = 240.;
++constexpr auto kFlickDistanceShare = 0.9;
++constexpr auto kMultiplierLimit = 16.;
++
++[[nodiscard]] float64 GlideDecay() {
++	static const auto result = -std::log(kGlideLeft);
++	return result;
++}
++
++[[nodiscard]] float64 Stretch(float64 raw, const TouchRange &range) {
++	return (raw < range.restFrom)
++		? (range.restFrom - (range.bandFrom
++			? TouchBand(range.restFrom - raw, range.viewport)
++			: 0.))
++		: (raw > range.restTill)
++		? (range.restTill + (range.bandTill
++			? TouchBand(raw - range.restTill, range.viewport)
++			: 0.))
++		: raw;
++}
++
++[[nodiscard]] float64 Unstretch(float64 position, const TouchRange &range) {
++	return (position < range.restFrom)
++		? (range.restFrom
++			- TouchBandInverse(range.restFrom - position, range.viewport))
++		: (position > range.restTill)
++		? (range.restTill
++			+ TouchBandInverse(position - range.restTill, range.viewport))
++		: position;
++}
++
++[[nodiscard]] int Outside(float64 position, const TouchRange &range) {
++	return (position < range.restFrom)
++		? -1
++		: (position > range.restTill)
++		? 1
++		: 0;
++}
++
++[[nodiscard]] int Sticky(float64 position, const TouchRange &range) {
++	return (position < range.freeFrom)
++		? -1
++		: (position > range.freeTill)
++		? 1
++		: 0;
++}
++
++} // namespace
++
++void TouchKinetics::press(QPointF point, float64 time) {
++	if (_motion != TouchMotion::Glide || time - _flickTime > kFlickTimeout) {
++		resetBuildUp();
++	}
++	_multiplierBefore = _multiplier;
++	_motion = TouchMotion::None;
++	_point = _sampled = point;
++	_sampleTime = time;
++	_samples = 0;
++	_speed = _speedBefore = 0.;
++}
++
++void TouchKinetics::track(QPointF point, float64 time) {
++	_point = point;
++	const auto elapsed = time - _sampleTime;
++	if (elapsed < kSampleMinimum) {
++		return;
++	}
++	_sampleBefore = _sample;
++	_sample = (point - _sampled) / elapsed;
++	_sampled = point;
++	_sampleTime = time;
++	++_samples;
++}
++
++float64 TouchKinetics::coordinate() const {
++	return (_axis == Qt::Vertical) ? _point.y() : _point.x();
++}
++
++float64 TouchKinetics::trackedSpeed() const {
++	const auto value = !_samples
++		? QPointF()
++		: (_samples == 1)
++		? _sample
++		: (_sample * kSampleShare + _sampleBefore * (1. - kSampleShare));
++	return -((_axis == Qt::Vertical) ? value.y() : value.x());
++}
++
++void TouchKinetics::takeSpeed() {
++	_speedBefore = _speed;
++	_speed = trackedSpeed();
++}
++
++void TouchKinetics::drag(
++		Qt::Orientation axis,
++		float64 position,
++		const TouchRange &range) {
++	_axis = axis;
++	_motion = TouchMotion::Drag;
++	_position = position;
++	_grabbed = Unstretch(position, range);
++	_grabbedAt = _followedAt = coordinate();
++	_restFrom = range.restFrom;
++	_restTill = range.restTill;
++	_dragged = 0.;
++	_speed = 0.;
++	takeSpeed();
++	buildUp(!Outside(position, range));
++}
++
++void TouchKinetics::follow(const TouchRange &range) {
++	const auto now = coordinate();
++	if (_restFrom != range.restFrom || _restTill != range.restTill) {
++		_restFrom = range.restFrom;
++		_restTill = range.restTill;
++		_grabbed = Unstretch(_position, range);
++		_grabbedAt = _followedAt;
++	}
++	_followedAt = now;
++	const auto raw = _grabbed - (now - _grabbedAt);
++	const auto was = _position;
++	const auto side = Outside(raw, range);
++	_position = Stretch(raw, range);
++	_dragged += _position - was;
++	if ((side < 0 && !range.bandFrom) || (side > 0 && !range.bandTill)) {
++		_grabbed = _position;
++		_grabbedAt = now;
++	}
++	takeSpeed();
++	buildUp(!side);
++}
++
++void TouchKinetics::buildUp(bool inside) {
++	const auto forward = (_speed > 0.);
++	if (!inside
++		|| (_speed != 0. && forward != _forward)
++		|| std::abs(_speed) < kFlickHold) {
++		resetBuildUp();
++	}
++	if (_speed != 0.) {
++		_forward = forward;
++	}
++	if (_flicks >= kFlicksForBuildUp) {
++		const auto step = 1. + (_flicks - kFlicksForBuildUp) / 2.;
++		const auto share = std::min(
++			std::abs(_dragged) / kFlickDistance,
++			kFlickDistanceShare);
++		_multiplier = std::min(
++			_multiplierBefore + step * share,
++			kMultiplierLimit);
++	}
++}
++
++void TouchKinetics::resetBuildUp() {
++	_flicks = 0;
++	_multiplier = _multiplierBefore = 1.;
++}
++
++void TouchKinetics::release(float64 time, const TouchRange &range) {
++	const auto rested = (time - _sampleTime > kRestTime);
++	const auto speed = (_motion != TouchMotion::Drag || rested)
++		? 0.
++		: (_speedBefore != 0.)
++		? (_speed * kReleaseShare + _speedBefore * (1. - kReleaseShare))
++		: _speed;
++	if (std::abs(speed) < kFlickMinimum || Outside(_position, range)) {
++		resetBuildUp();
++	} else {
++		++_flicks;
++		_flickTime = time;
++	}
++	launch(speed, range);
++}
++
++void TouchKinetics::settle(float64 position, const TouchRange &range) {
++	_position = position;
++	resetBuildUp();
++	launch(0., range);
++}
++
++void TouchKinetics::launch(float64 speed, const TouchRange &range) {
++	_started = false;
++	_startPosition = _position;
++	_startSpeed = speed;
++	_side = Outside(_position, range);
++	if (!_side) {
++		const auto sticky = Sticky(_position, range);
++		const auto reach = _position + kGlideReach * speed;
++		const auto slow = (std::abs(speed) < kGlideMinimum);
++		if (sticky && (slow || Sticky(reach, range))) {
++			_side = sticky;
++		} else if (slow) {
++			_motion = TouchMotion::None;
++			return;
++		}
++	}
++	if (_side) {
++		_edge = (_side < 0) ? range.restFrom : range.restTill;
++		_startPosition -= _edge;
++		_multiplier = 1.;
++	}
++	_motion = _side ? TouchMotion::Return : TouchMotion::Glide;
++}
++
++void TouchKinetics::advance(
++		float64 time,
++		float64 interval,
++		const TouchRange &range) {
++	if (!moving()) {
++		return;
++	} else if (!_started) {
++		_started = true;
++		_startTime = time - interval;
++	}
++	const auto elapsed = std::max(time - _startTime, 0.);
++	if (_motion == TouchMotion::Glide) {
++		glide(elapsed, range);
++	} else {
++		giveBack(elapsed, range);
++	}
++}
++
++void TouchKinetics::glide(float64 elapsed, const TouchRange &range) {
++	const auto decay = GlideDecay();
++	const auto reach = kGlideReach * _startSpeed * _multiplier;
++	const auto whole = std::log(std::abs(_startSpeed) / kStopSpeed) / decay;
++	const auto finished = (elapsed >= whole);
++	const auto left = std::exp(-decay * std::min(elapsed, whole));
++	const auto position = _startPosition + reach * (1. - left);
++	const auto side = Outside(position, range);
++	if (!side) {
++		_position = position;
++		if (finished) {
++			launch(0., range);
++		}
++		return;
++	}
++	const auto edge = (side < 0) ? range.restFrom : range.restTill;
++	const auto crossed = 1. - (edge - _startPosition) / reach;
++	const auto sudden = (crossed > 1.) || (side > 0) != (_startSpeed > 0.);
++	if ((side < 0) ? !range.bandFrom : !range.bandTill) {
++		_position = edge;
++		stop();
++		return;
++	}
++	const auto spent = sudden ? elapsed : (-std::log(crossed) / decay);
++	_startTime += spent;
++	_startSpeed *= sudden ? left : crossed;
++	_startPosition = sudden ? (_position - edge) : 0.;
++	_edge = edge;
++	_side = side;
++	_motion = TouchMotion::Return;
++	resetBuildUp();
++	giveBack(elapsed - spent, range);
++}
++
++void TouchKinetics::giveBack(float64 elapsed, const TouchRange &range) {
++	const auto edge = (_side < 0) ? range.restFrom : range.restTill;
++	const auto left = std::exp(-GlideDecay() * elapsed);
++	const auto kept = std::exp(-kReturnDecay * elapsed);
++	const auto stretch = kept
++		* (_startPosition + kGlideReach * _startSpeed * (1. - left));
++	const auto speed = kept * left * _startSpeed;
++	if (std::abs(edge - _edge) > kStopDistance) {
++		const auto pulled = Outside(_position, range)
++			|| Sticky(_position, range);
++		_startTime += elapsed;
++		launch(pulled ? (speed - kReturnDecay * stretch) : 0., range);
++		_started = true;
++	} else if (std::abs(stretch) <= kStopDistance
++		&& std::abs(speed) < kStopSpeed) {
++		_position = edge;
++		stop();
++	} else {
++		_position = edge + stretch;
++	}
++}
++
++void TouchKinetics::shift(float64 delta) {
++	_position += delta;
++	_grabbed += delta;
++	if (_motion == TouchMotion::Glide) {
++		_startPosition += delta;
++	} else if (_motion == TouchMotion::Return) {
++		_edge += delta;
++	}
++}
++
++void TouchKinetics::stop() {
++	_motion = TouchMotion::None;
++	resetBuildUp();
++}
++
++} // namespace Ui
+diff --git a/ui/ui_touch_kinetics.h b/ui/ui_touch_kinetics.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..40facc736525964e9ddd9ae302b656a2c9987c26
+--- /dev/null
++++ b/ui/ui_touch_kinetics.h
+@@ -0,0 +1,102 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "base/basic_types.h"
++
++#include <QtCore/QPointF>
++
++namespace Ui {
++
++struct TouchRange {
++	float64 restFrom = 0.;
++	float64 freeFrom = 0.;
++	float64 freeTill = 0.;
++	float64 restTill = 0.;
++	float64 viewport = 0.;
++	bool bandFrom = false;
++	bool bandTill = false;
++};
++
++enum class TouchMotion : uchar {
++	None,
++	Drag,
++	Glide,
++	Return,
++};
++
++class TouchKinetics final {
++public:
++	void press(QPointF point, float64 time);
++	void track(QPointF point, float64 time);
++	void drag(
++		Qt::Orientation axis,
++		float64 position,
++		const TouchRange &range);
++	void follow(const TouchRange &range);
++	void release(float64 time, const TouchRange &range);
++	void settle(float64 position, const TouchRange &range);
++	void advance(float64 time, float64 interval, const TouchRange &range);
++	void shift(float64 delta);
++	void stop();
++
++	[[nodiscard]] TouchMotion motion() const {
++		return _motion;
++	}
++	[[nodiscard]] bool moving() const {
++		return (_motion == TouchMotion::Glide)
++			|| (_motion == TouchMotion::Return);
++	}
++	[[nodiscard]] float64 position() const {
++		return _position;
++	}
++
++private:
++	[[nodiscard]] float64 coordinate() const;
++	[[nodiscard]] float64 trackedSpeed() const;
++	void takeSpeed();
++	void buildUp(bool inside);
++	void resetBuildUp();
++	void launch(float64 speed, const TouchRange &range);
++	void glide(float64 elapsed, const TouchRange &range);
++	void giveBack(float64 elapsed, const TouchRange &range);
++
++	QPointF _point;
++	QPointF _sampled;
++	QPointF _sample;
++	QPointF _sampleBefore;
++	float64 _sampleTime = 0.;
++	int _samples = 0;
++
++	Qt::Orientation _axis = Qt::Vertical;
++	TouchMotion _motion = TouchMotion::None;
++	float64 _position = 0.;
++	float64 _grabbed = 0.;
++	float64 _grabbedAt = 0.;
++	float64 _followedAt = 0.;
++	float64 _restFrom = 0.;
++	float64 _restTill = 0.;
++	float64 _dragged = 0.;
++	float64 _speed = 0.;
++	float64 _speedBefore = 0.;
++
++	float64 _startTime = 0.;
++	float64 _startPosition = 0.;
++	float64 _startSpeed = 0.;
++	float64 _edge = 0.;
++	int _side = 0;
++	bool _started = false;
++
++	int _flicks = 0;
++	float64 _flickTime = 0.;
++	float64 _multiplier = 1.;
++	float64 _multiplierBefore = 1.;
++	bool _forward = false;
++
++};
++
++} // namespace Ui
+diff --git a/ui/ui_touch_scroller.cpp b/ui/ui_touch_scroller.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d6797b589a443849e2a4078c70407e488c29880
+--- /dev/null
++++ b/ui/ui_touch_scroller.cpp
+@@ -0,0 +1,325 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#include "ui/ui_touch_scroller.h"
++
++#include "base/qt/qt_common_adapters.h"
++#include "ui/platform/ui_platform_touch_clock.h"
++#include "ui/ui_touch_input.h"
++
++#include <crl/crl_on_main.h>
++#include <crl/crl_time.h>
++
++#include <QtGui/QtEvents>
++#include <QtWidgets/QApplication>
++
++namespace Ui {
++namespace {
++
++#ifdef Q_OS_IOS
++constexpr auto kFrameFallback = crl::time(100);
++#else // Q_OS_IOS
++constexpr auto kFrameInterval = crl::time(8);
++#endif // Q_OS_IOS
++
++[[nodiscard]] float64 TouchTime(not_null<QTouchEvent*> e) {
++#ifdef Q_OS_IOS
++	return Platform::ExactTouchTime(e->timestamp());
++#else // Q_OS_IOS
++	return float64(e->timestamp());
++#endif // Q_OS_IOS
++}
++
++[[nodiscard]] Platform::FrameTime FrameNow() {
++#ifdef Q_OS_IOS
++	return Platform::FrameClock();
++#else // Q_OS_IOS
++	return {
++		.now = crl::profile() / 1000.,
++		.interval = float64(kFrameInterval),
++	};
++#endif // Q_OS_IOS
++}
++
++[[nodiscard]] bool Scrollable(const TouchRange &range) {
++	return (range.restTill > range.restFrom)
++		|| range.bandFrom
++		|| range.bandTill;
++}
++
++[[nodiscard]] bool Resized(const TouchRange &was, const TouchRange &now) {
++	return (was.restFrom != now.restFrom)
++		|| (was.freeFrom != now.freeFrom)
++		|| (was.freeTill != now.freeTill)
++		|| (was.restTill != now.restTill)
++		|| (was.viewport != now.viewport);
++}
++
++} // namespace
++
++TouchScroller::TouchScroller(TouchScrollerHost &&host)
++: _host(std::move(host))
++, _timer([=] { frame(); }) {
++}
++
++TouchScroller::~TouchScroller() {
++	stopFrames();
++}
++
++bool TouchScroller::press(not_null<QTouchEvent*> e) {
++#ifdef Q_OS_IOS
++	Platform::TrackTouchTimes();
++#endif // Q_OS_IOS
++	_timer.cancel();
++	_frames.destroy();
++	_caught = _allowed = _kinetics.moving();
++	const auto &point = e->touchPoints().front();
++	_finger = point.id();
++	_fingerShift = QPointF();
++	_pressed = _point = point.screenPos();
++	_kinetics.press(_point, TouchTime(e));
++	const auto caught = _caught;
++	report(caught ? TouchMotion::Drag : TouchMotion::None);
++	return caught;
++}
++
++QPointF TouchScroller::locate(not_null<QTouchEvent*> e) {
++	const auto &points = e->touchPoints();
++	for (const auto &point : points) {
++		if (point.id() == _finger) {
++			return point.screenPos() + _fingerShift;
++		}
++	}
++	for (const auto &point : points) {
++		if (point.state() != Qt::TouchPointReleased) {
++			_finger = point.id();
++			_fingerShift = _point - point.screenPos();
++			break;
++		}
++	}
++	return _point;
++}
++
++void TouchScroller::track(not_null<QTouchEvent*> e) {
++	if (e->touchPoints().isEmpty()) {
++		return;
++	}
++	_point = locate(e);
++	_kinetics.track(_point, TouchTime(e));
++	if (_kinetics.motion() == TouchMotion::Drag) {
++		sync();
++		_kinetics.follow(range());
++		_lastFrame = FrameNow().now;
++		apply();
++	} else if (_allowed) {
++		drag();
++	}
++}
++
++void TouchScroller::drag() {
++	_allowed = true;
++	const auto axis = chooseAxis();
++	if (!axis || _kinetics.motion() == TouchMotion::Drag) {
++		return;
++	}
++	_axis = *axis;
++	_applied = _host.position(_axis);
++	_limits = range();
++	_lastFrame = 0.;
++	runClock(true);
++	_kinetics.drag(_axis, _applied, _limits);
++	report(TouchMotion::Drag);
++}
++
++std::optional<Qt::Orientation> TouchScroller::chooseAxis() const {
++	const auto travel = _point - _pressed;
++	const auto x = std::abs(travel.x());
++	const auto y = std::abs(travel.y());
++	const auto suits = [&](Qt::Orientation axis) {
++		const auto own = (axis == Qt::Vertical) ? y : x;
++		const auto cross = (axis == Qt::Vertical) ? x : y;
++		return (own >= QApplication::startDragDistance())
++			&& (2 * own >= cross)
++			&& Scrollable(_host.range(axis));
++	};
++	const auto main = (x > y) ? Qt::Horizontal : Qt::Vertical;
++	const auto other = (x > y) ? Qt::Vertical : Qt::Horizontal;
++	return suits(main)
++		? std::make_optional(main)
++		: suits(other)
++		? std::make_optional(other)
++		: std::nullopt;
++}
++
++bool TouchScroller::release(not_null<QTouchEvent*> e) {
++	_allowed = false;
++	if (!base::take(_caught) && _kinetics.motion() != TouchMotion::Drag) {
++		return false;
++	}
++	sync();
++	_kinetics.release(TouchTime(e), range());
++	if (!_kinetics.moving()) {
++		finish();
++		return false;
++	}
++	const auto weak = base::make_weak(this);
++	report(_kinetics.motion());
++	if (!weak || !_kinetics.moving()) {
++		return false;
++	}
++	startFrames();
++	frame();
++	return weak && _kinetics.moving();
++}
++
++void TouchScroller::cancel() {
++	_allowed = false;
++	if (!base::take(_caught) && _kinetics.motion() != TouchMotion::Drag) {
++		return;
++	}
++	sync();
++	const auto limits = range();
++	const auto position = std::clamp(
++		_applied,
++		int(base::SafeRound(limits.restFrom)),
++		int(base::SafeRound(limits.restTill)));
++	const auto weak = base::make_weak(this);
++	if (position != _applied) {
++		_host.scroll(_axis, position);
++	}
++	if (weak) {
++		_kinetics.stop();
++		finish();
++	}
++}
++
++void TouchScroller::stop() {
++	if (_kinetics.moving()) {
++		sync();
++		if (_kinetics.moving()) {
++			_kinetics.settle(_kinetics.position(), range());
++		}
++		if (!_kinetics.moving()) {
++			finish();
++		}
++	}
++}
++
++void TouchScroller::finish() {
++	stopFrames();
++	report(TouchMotion::None);
++}
++
++void TouchScroller::sync() {
++	const auto now = _host.position(_axis);
++	const auto limits = range();
++	const auto resized = Resized(std::exchange(_limits, limits), limits);
++	if (_applied == now) {
++		return;
++	}
++	_kinetics.shift(now - _applied);
++	_applied = now;
++	if (!resized && _kinetics.moving()) {
++		_kinetics.settle(_kinetics.position(), limits);
++	}
++}
++
++void TouchScroller::apply() {
++	const auto position = int(base::SafeRound(_kinetics.position()));
++	if (_applied == position) {
++		return;
++	}
++	const auto weak = base::make_weak(this);
++	const auto scrolled = _host.scroll(_axis, position);
++	if (!weak) {
++		return;
++	}
++	_applied = _host.position(_axis);
++	_limits = range();
++	if (_applied != position) {
++		_kinetics.shift(_applied - position);
++	}
++	if (!scrolled && _kinetics.moving()) {
++		_kinetics.stop();
++	}
++}
++
++void TouchScroller::report(TouchMotion motion) {
++	if (_reported != motion || _reportedAxis != _axis) {
++		_reported = motion;
++		_reportedAxis = _axis;
++		_host.motion(_axis, motion);
++	}
++}
++
++TouchRange TouchScroller::range() const {
++	return _host.range(_axis);
++}
++
++void TouchScroller::startFrames() {
++#ifdef Q_OS_IOS
++	_timer.callEach(kFrameFallback);
++	crl::on_main_update_requests(
++	) | rpl::on_next([=] {
++		frame();
++	}, _frames);
++	RequestDisplayFrame();
++#else // Q_OS_IOS
++	_timer.callEach(kFrameInterval);
++#endif // Q_OS_IOS
++}
++
++void TouchScroller::stopFrames() {
++	_timer.cancel();
++	_frames.destroy();
++	runClock(false);
++}
++
++void TouchScroller::runClock(bool running) {
++	if (_clockRunning == running) {
++		return;
++	}
++	_clockRunning = running;
++#ifdef Q_OS_IOS
++	if (running) {
++		Platform::StartFrameClock();
++	} else {
++		Platform::StopFrameClock();
++	}
++#endif // Q_OS_IOS
++}
++
++void TouchScroller::frame() {
++#ifdef Q_OS_IOS
++	RequestDisplayFrame();
++	if (Platform::TouchLanding()) {
++		return;
++	}
++#endif // Q_OS_IOS
++	const auto time = FrameNow();
++	if (time.now <= _lastFrame) {
++		return;
++	}
++	_lastFrame = time.now;
++	const auto weak = base::make_weak(this);
++	sync();
++	if (!_kinetics.moving()) {
++		finish();
++		return;
++	}
++	_kinetics.advance(time.now, time.interval, range());
++	if (_kinetics.moving()) {
++		report(_kinetics.motion());
++	}
++	if (weak) {
++		apply();
++	}
++	if (weak && !_kinetics.moving()) {
++		finish();
++	}
++}
++
++} // namespace Ui
+diff --git a/ui/ui_touch_scroller.h b/ui/ui_touch_scroller.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfcb1fa7d51a3f01c6083880ed686b59ed5aaa51
+--- /dev/null
++++ b/ui/ui_touch_scroller.h
+@@ -0,0 +1,75 @@
++// This file is part of Desktop App Toolkit,
++// a set of libraries for developing nice desktop applications.
++//
++// For license and copyright information please follow this link:
++// https://github.com/desktop-app/legal/blob/master/LEGAL
++//
++#pragma once
++
++#include "base/timer.h"
++#include "base/weak_ptr.h"
++#include "ui/ui_touch_kinetics.h"
++
++#include <rpl/lifetime.h>
++
++class QTouchEvent;
++
++namespace Ui {
++
++struct TouchScrollerHost {
++	Fn<TouchRange(Qt::Orientation)> range;
++	Fn<int(Qt::Orientation)> position;
++	Fn<bool(Qt::Orientation, int)> scroll;
++	Fn<void(Qt::Orientation, TouchMotion)> motion;
++};
++
++class TouchScroller final : public base::has_weak_ptr {
++public:
++	explicit TouchScroller(TouchScrollerHost &&host);
++	~TouchScroller();
++
++	[[nodiscard]] bool press(not_null<QTouchEvent*> e);
++	void track(not_null<QTouchEvent*> e);
++	void drag();
++	bool release(not_null<QTouchEvent*> e);
++	void cancel();
++	void stop();
++
++	[[nodiscard]] QPointF point() const {
++		return _point;
++	}
++
++private:
++	[[nodiscard]] QPointF locate(not_null<QTouchEvent*> e);
++	void startFrames();
++	void stopFrames();
++	void runClock(bool running);
++	void frame();
++	void finish();
++	void sync();
++	void apply();
++	void report(TouchMotion motion);
++	[[nodiscard]] std::optional<Qt::Orientation> chooseAxis() const;
++	[[nodiscard]] TouchRange range() const;
++
++	const TouchScrollerHost _host;
++	TouchKinetics _kinetics;
++	base::Timer _timer;
++	rpl::lifetime _frames;
++	Qt::Orientation _axis = Qt::Vertical;
++	QPointF _pressed;
++	QPointF _point;
++	QPointF _fingerShift;
++	int _finger = 0;
++	TouchRange _limits;
++	int _applied = 0;
++	float64 _lastFrame = 0.;
++	TouchMotion _reported = TouchMotion::None;
++	Qt::Orientation _reportedAxis = Qt::Vertical;
++	bool _allowed = false;
++	bool _caught = false;
++	bool _clockRunning = false;
++
++};
++
++} // namespace Ui
+diff --git a/ui/widgets/elastic_scroll.cpp b/ui/widgets/elastic_scroll.cpp
+index e736495a9cb80fffdb16347b6b4b5946c91d8370..2d713c29eab9a70d79eb09f51be42cc2bb763669 100644
+--- a/ui/widgets/elastic_scroll.cpp
++++ b/ui/widgets/elastic_scroll.cpp
+@@ -22,6 +22,7 @@ namespace {
+ 
+ constexpr auto kOverscrollFromThreshold = -(1 << 30);
+ constexpr auto kOverscrollTillThreshold = (1 << 30);
++constexpr auto kTouchOverscrollMultiplier = 2;
+ 
+ // Rubber-band physics matching WebKit / Chromium
+ // (blink::ElasticOverscrollControllerExponential), which in turn
+@@ -49,22 +50,9 @@ constexpr auto kPullBandStiffness = 2.5;
+ // overscroll default only positions the resting point on that curve,
+ // so collapsing from an expanded default re-traverses the soft range
+ // while pulling deeper than the distance stays stiff.
+-constexpr auto kPhoneSpringDecay = 12.57;
+-constexpr auto kPhoneBandVelocity = 0.55;
+-
+-[[nodiscard]] float64 SpringDecay() {
+-	return PhoneMode()
+-		? kPhoneSpringDecay
+-		: (kRubberBandStiffness / kRubberBandPeriod);
+-}
+-
+ [[nodiscard]] float64 PullAccumulatedFromOverscroll(
+ 		float64 value,
+-		float64 distance,
+-		int size) {
+-	if (PhoneMode()) {
+-		return TouchBandInverse(value, size);
+-	}
++		float64 distance) {
+ 	return (value <= distance)
+ 		? value * kPullBandStiffness
+ 		: distance * kPullBandStiffness
+@@ -73,11 +61,7 @@ constexpr auto kPhoneBandVelocity = 0.55;
+ 
+ [[nodiscard]] float64 PullOverscrollFromAccumulated(
+ 		float64 value,
+-		float64 distance,
+-		int size) {
+-	if (PhoneMode()) {
+-		return TouchBand(value, size);
+-	}
++		float64 distance) {
+ 	const auto softAccumulated = distance * kPullBandStiffness;
+ 	return (value <= softAccumulated)
+ 		? value / kPullBandStiffness
+@@ -420,7 +404,7 @@ ElasticScroll::ElasticScroll(
+ : RpWidget(parent)
+ , _st(st)
+ , _bar(std::make_unique<ElasticScrollBar>(this, _st, orientation))
+-, _touchTimer([=] { touchHold(); })
++, _touchTimer([=] { _touchRightButton = true; })
+ , _touchScrollTimer([=] { touchScrollTimer(); })
+ , _vertical(orientation == Qt::Vertical)
+ , _position(Position{ 0, 0 })
+@@ -467,7 +451,7 @@ void ElasticScroll::setHandleTouch(bool handle) {
+ 	}
+ 	_touchDisabled = !handle;
+ 	constexpr auto attribute = Qt::WA_AcceptTouchEvents;
+-	setAttribute(attribute, handle);
++	setAttribute(attribute, handle || PhoneMode());
+ 	if (_widget) {
+ 		if (handle) {
+ 			_widgetAcceptsTouch = _widget->testAttribute(attribute);
+@@ -500,22 +484,7 @@ QWidget *ElasticScroll::viewport() const {
+ 	return _widget;
+ }
+ 
+-void ElasticScroll::touchHold() {
+-	if (!PhoneMode()) {
+-		_touchRightButton = true;
+-		return;
+-	}
+-	const auto weak = base::make_weak(this);
+-	if (SendTouchHold(this, _touchStart) && weak) {
+-		_touchPress = false;
+-	}
+-}
+-
+ void ElasticScroll::touchDeaccelerate(int32 elapsed) {
+-	if (PhoneMode()) {
+-		_touchSpeed = TouchDecelerated(_touchSpeed, elapsed);
+-		return;
+-	}
+ 	int32 x = _touchSpeed.x();
+ 	int32 y = _touchSpeed.y();
+ 	_touchSpeed.setX((x == 0)
+@@ -531,6 +500,9 @@ void ElasticScroll::touchDeaccelerate(int32 elapsed) {
+ }
+ 
+ void ElasticScroll::overscrollReturn() {
++	if (_touchMotion != TouchMotion::None) {
++		return;
++	}
+ 	_overscrollReturning = true;
+ 	_ignoreMomentumFromOverscroll = _overscroll;
+ 	if (overscrollFinish()) {
+@@ -620,13 +592,6 @@ void ElasticScroll::trackWheelVelocity(
+ 	_lastWheelPhaseMomentum = momentum;
+ }
+ 
+-float64 ElasticScroll::overscrollSpringPush() const {
+-	return PhoneMode()
+-		? ((_springV0 * (_springX0 ? kPhoneBandVelocity : 1.))
+-			+ (kPhoneSpringDecay * _springX0))
+-		: (_springV0 * kRubberBandAmplitude);
+-}
+-
+ void ElasticScroll::overscrollSpringStart(int side) {
+ 	_springSide = side;
+ 	_springTarget = (side < 0)
+@@ -642,8 +607,8 @@ void ElasticScroll::overscrollSpringStart(int side) {
+ 	// taken from the stretch when there is one and from the edge side
+ 	// otherwise.
+ 	const auto reference = _springX0 ? _springX0 : float64(_springSide);
+-	const auto push = overscrollSpringPush();
+-	const auto decay = SpringDecay();
++	const auto push = _springV0 * kRubberBandAmplitude;
++	const auto decay = kRubberBandStiffness / kRubberBandPeriod;
+ 	_springPeakTime = ((push != 0.) && ((push > 0.) == (reference > 0.)))
+ 		? std::max(0., (1. / decay) - (_springX0 / push))
+ 		: 0.;
+@@ -657,8 +622,8 @@ void ElasticScroll::overscrollSpringStart(int side) {
+ void ElasticScroll::overscrollSpringUpdate() {
+ 	const auto progress = _overscrollReturnAnimation.value(1.);
+ 	const auto time = progress * kRubberBandMaxReturnDuration / 1000.;
+-	const auto decay = SpringDecay();
+-	const auto value = (_springX0 + (overscrollSpringPush() * time))
++	const auto decay = kRubberBandStiffness / kRubberBandPeriod;
++	const auto value = (_springX0 + (_springV0 * kRubberBandAmplitude * time))
+ 		* std::exp(-decay * time);
+ 	const auto rounded = int(base::SafeRound(value));
+ 	const auto reference = _springX0 ? _springX0 : float64(_springSide);
+@@ -788,28 +753,16 @@ int ElasticScroll::scrollTop() const {
+ 
+ void ElasticScroll::touchScrollTimer() {
+ 	auto nowTime = crl::now();
+-	if (_touchScrollState == TouchScrollState::Acceleration && _touchWaitingAcceleration && (nowTime - _touchAccelerationTime) > TouchCatchDelay()) {
++	if (_touchScrollState == TouchScrollState::Acceleration && _touchWaitingAcceleration && (nowTime - _touchAccelerationTime) > 40) {
+ 		_touchScrollState = TouchScrollState::Manual;
+ 		sendWheelEvent(Qt::ScrollEnd);
+ 		touchResetSpeed();
+ 	} else if (_touchScrollState == TouchScrollState::Auto || _touchScrollState == TouchScrollState::Acceleration) {
+ 		int32 elapsed = int32(nowTime - _touchTime);
+ 		QPoint delta = _touchSpeed * elapsed / 1000;
+-		if (!TouchFlingStep(_touchSpeed, &elapsed, &delta)) {
+-			return;
+-		}
+-		const auto was = position();
+-		const auto weak = base::make_weak(this);
+ 		sendWheelEvent(
+ 			_touchPress ? Qt::ScrollUpdate : Qt::ScrollMomentum,
+ 			delta);
+-		if (!weak) {
+-			return;
+-		} else if (PhoneMode()
+-			&& !_touchPress
+-			&& (_overscrollReturning || (position() == was))) {
+-			touchResetSpeed();
+-		}
+ 
+ 		if (_touchSpeed.isNull()) {
+ 			_touchScrollState = TouchScrollState::Manual;
+@@ -817,11 +770,9 @@ void ElasticScroll::touchScrollTimer() {
+ 			_touchScroll = false;
+ 			_touchScrollTimer.cancel();
+ 		} else {
+-			_touchTime += elapsed;
++			_touchTime = nowTime;
+ 		}
+ 		touchDeaccelerate(elapsed);
+-	} else {
+-		_touchScrollTimer.cancel();
+ 	}
+ }
+ 
+@@ -856,9 +807,8 @@ void ElasticScroll::touchUpdateSpeed() {
+ 			} else {
+ 				// we average the speed to avoid strange effects with the last delta
+ 				if (!_touchSpeed.isNull()) {
+-					const auto limit = TouchFlickLimit();
+-					_touchSpeed.setX(std::clamp((_touchSpeed.x() / 4) + (newSpeedX * 3 / 4), -limit, +limit));
+-					_touchSpeed.setY(std::clamp((_touchSpeed.y() / 4) + (newSpeedY * 3 / 4), -limit, +limit));
++					_touchSpeed.setX(std::clamp((_touchSpeed.x() / 4) + (newSpeedX * 3 / 4), -kMaxScrollFlick, +kMaxScrollFlick));
++					_touchSpeed.setY(std::clamp((_touchSpeed.y() / 4) + (newSpeedY * 3 / 4), -kMaxScrollFlick, +kMaxScrollFlick));
+ 				} else {
+ 					_touchSpeed = QPoint(newSpeedX, newSpeedY);
+ 				}
+@@ -893,6 +843,22 @@ bool ElasticScroll::eventHook(QEvent *e) {
+ 			QGuiApplication::sendEvent(_widget, &ev);
+ 		}
+ 		return true;
++	} else if ((e->type() == QEvent::TouchBegin
++			|| e->type() == QEvent::TouchUpdate
++			|| e->type() == QEvent::TouchEnd
++			|| e->type() == QEvent::TouchCancel)
++		&& _touchDisabled
++		&& _widget
++		&& PhoneMode()) {
++		const auto &points = static_cast<QTouchEvent*>(e)->touchPoints();
++		if (e->type() == QEvent::TouchBegin
++			&& (points.isEmpty()
++				|| childAt(mapFromGlobal(
++					points.front().screenPos().toPoint())))) {
++			e->ignore();
++			return false;
++		}
++		return QCoreApplication::sendEvent(_widget, e);
+ 	}
+ 	return RpWidget::eventHook(e);
+ }
+@@ -1126,10 +1092,9 @@ bool ElasticScroll::handleWheelEvent(
+ 		return !ignore;
+ 	}
+ 	if (touch) {
+-		delta *= TouchOverscrollMultiplier();
++		delta *= kTouchOverscrollMultiplier;
+ 	}
+ 	if (!_overscrollAccumulated
+-		&& !PhoneMode()
+ 		&& overscrollSpringSide(delta)
+ 		&& !overscrollPullSide(delta)) {
+ 		if (base::OppositeSigns(_pendingOverscrollDelta, delta)) {
+@@ -1218,12 +1183,11 @@ int ElasticScroll::overscrollFromAccumulated(
+ 		: _overscrollDefaultTill));
+ 	const auto baseAccumulated = PullAccumulatedFromOverscroll(
+ 		base,
+-		distance,
+-		height());
++		distance);
+ 	const auto total = baseAccumulated + sign * accumulated;
+ 	const auto visual = (total < 0)
+-		? -PullOverscrollFromAccumulated(-total, distance, height())
+-		: PullOverscrollFromAccumulated(total, distance, height());
++		? -PullOverscrollFromAccumulated(-total, distance)
++		: PullOverscrollFromAccumulated(total, distance);
+ 	return int(base::SafeRound(sign * (visual - base)));
+ }
+ 
+@@ -1238,12 +1202,11 @@ int ElasticScroll::overscrollToAccumulated(int side, int overscroll) const {
+ 		: _overscrollDefaultTill));
+ 	const auto baseAccumulated = PullAccumulatedFromOverscroll(
+ 		base,
+-		distance,
+-		height());
++		distance);
+ 	const auto visual = base + sign * overscroll;
+ 	const auto total = (visual < 0)
+-		? -PullAccumulatedFromOverscroll(-visual, distance, height())
+-		: PullAccumulatedFromOverscroll(visual, distance, height());
++		? -PullAccumulatedFromOverscroll(-visual, distance)
++		: PullAccumulatedFromOverscroll(visual, distance);
+ 	return int(base::SafeRound(sign * (total - baseAccumulated)));
+ }
+ 
+@@ -1290,6 +1253,26 @@ bool ElasticScroll::filterOutTouchEvent(QEvent *e) {
+ }
+ 
+ void ElasticScroll::handleTouchEvent(QTouchEvent *e) {
++	if (PhoneMode()) {
++		if (!_touchArea) {
++			_touchArea = std::make_unique<TouchArea>(this, TouchScrollerHost{
++				.range = [=](Qt::Orientation axis) {
++					return ((axis == Qt::Vertical) == _vertical)
++						? touchRange()
++						: TouchRange();
++				},
++				.position = [=](Qt::Orientation) { return touchPosition(); },
++				.scroll = [=](Qt::Orientation, int position) {
++					return touchScrollTo(position);
++				},
++				.motion = [=](Qt::Orientation, TouchMotion motion) {
++					touchMotion(motion);
++				},
++			}, [=](bool pressing) { _touchMaybePressing = pressing; });
++		}
++		_touchArea->handle(e);
++		return;
++	}
+ 	if (!e->touchPoints().isEmpty()) {
+ 		_touchPreviousPosition = _touchPosition;
+ 		_touchPosition = e->touchPoints().cbegin()->screenPos().toPoint();
+@@ -1353,8 +1336,7 @@ void ElasticScroll::handleTouchEvent(QTouchEvent *e) {
+ 			if (_touchScrollState == TouchScrollState::Manual) {
+ 				_touchScrollState = TouchScrollState::Auto;
+ 				_touchPreviousPositionValid = false;
+-				_touchSpeed = TouchReleaseSpeed(_touchSpeed, _touchSpeedTime);
+-				_touchScrollTimer.start();
++				_touchScrollTimer.callEach(15);
+ 				_touchTime = crl::now();
+ 			} else if (_touchScrollState == TouchScrollState::Auto) {
+ 				_touchScrollState = TouchScrollState::Manual;
+@@ -1388,17 +1370,11 @@ void ElasticScroll::handleTouchEvent(QTouchEvent *e) {
+ 	} break;
+ 
+ 	case QEvent::TouchCancel: {
+-		const auto pressed = _touchPress;
+ 		_touchPress = false;
+ 		_touchScroll = false;
+ 		_touchMaybePressing = false;
+ 		_touchScrollState = TouchScrollState::Manual;
+ 		_touchTimer.cancel();
+-		_touchScrollTimer.cancel();
+-		touchResetSpeed();
+-		if (pressed && PhoneMode()) {
+-			sendWheelEvent(Qt::ScrollEnd);
+-		}
+ 	} break;
+ 	}
+ }
+@@ -1461,6 +1437,128 @@ void ElasticScroll::touchScrollFinish(bool cancelled) {
+ 	sendWheelEvent(Qt::ScrollEnd, {}, WheelSource::ExactTouch);
+ }
+ 
++TouchRange ElasticScroll::touchRange() const {
++	const auto max = _state.fullSize
++		- (_state.visibleTill - _state.visibleFrom);
++	const auto allowed = [](OverscrollType type, const Fn<bool()> &edge) {
++		return (type != OverscrollType::None) && (!edge || edge());
++	};
++	const auto from = allowed(_overscrollTypeFrom, _overscrollAllowFrom);
++	const auto till = allowed(_overscrollTypeTill, _overscrollAllowTill);
++	return {
++		.restFrom = from ? float64(_overscrollDefaultFrom) : 0.,
++		.freeFrom = 0.,
++		.freeTill = float64(max),
++		.restTill = float64(max + (till ? _overscrollDefaultTill : 0)),
++		.viewport = float64(_vertical ? height() : width()),
++		.bandFrom = from,
++		.bandTill = till,
++	};
++}
++
++int ElasticScroll::touchPosition() const {
++	const auto max = _state.fullSize
++		- (_state.visibleTill - _state.visibleFrom);
++	return std::clamp(_state.visibleFrom, 0, std::max(max, 0)) + _overscroll;
++}
++
++bool ElasticScroll::touchScrollTo(int position) {
++	if (_disabled || !_widget) {
++		return false;
++	}
++	const auto weak = base::make_weak(this);
++	const auto phase = (_touchMotion == TouchMotion::Drag)
++		? Qt::ScrollUpdate
++		: Qt::ScrollMomentum;
++	if (offerTouchWheel(phase, touchPosition() - position) || !weak) {
++		return false;
++	}
++	const auto computeMax = [&] {
++		return _state.fullSize - (_state.visibleTill - _state.visibleFrom);
++	};
++	auto max = computeMax();
++	if (position > max && !_overscroll) {
++		requestBottomContent(position - _state.visibleFrom);
++		if (!weak) {
++			return false;
++		}
++		max = computeMax();
++	}
++	const auto overscroll = (position < 0)
++		? position
++		: std::max(position - max, 0);
++	_ignoreMomentumFromOverscroll = _pendingOverscrollDelta = 0;
++	if (overscroll) {
++		_overscrollAccumulated = overscroll;
++		_overscrollAccumulated = currentOverscrollDefaultAccumulated()
++			+ overscrollToAccumulated(
++				overscroll,
++				overscroll - ((overscroll < 0)
++					? _overscrollDefaultFrom
++					: _overscrollDefaultTill));
++		applyOverscroll(overscroll);
++		return true;
++	}
++	_overscroll = _overscrollAccumulated = 0;
++	if (position > 0) {
++		_overscrollDefaultFrom = 0;
++	}
++	if (position < max) {
++		_overscrollDefaultTill = 0;
++	}
++	applyScrollTo(position);
++	return true;
++}
++
++void ElasticScroll::touchMotion(TouchMotion motion) {
++	if (_touchMotion == motion) {
++		return;
++	}
++	const auto weak = base::make_weak(this);
++	const auto was = std::exchange(_touchMotion, motion);
++	if (was == TouchMotion::None) {
++		_smoothWheel.stop();
++		overscrollReturnCancel();
++		if (weak) {
++			offerTouchWheel(Qt::ScrollBegin, 0);
++		}
++	}
++	if (weak) {
++		_movement = (motion == TouchMotion::Drag)
++			? Movement::Progress
++			: (motion == TouchMotion::Glide)
++			? Movement::Momentum
++			: (motion == TouchMotion::Return)
++			? Movement::Returning
++			: Movement::None;
++	}
++	if (weak && motion == TouchMotion::None) {
++		offerTouchWheel(Qt::ScrollEnd, 0);
++		if (weak && _overscroll != currentOverscrollDefault()) {
++			overscrollReturn();
++		}
++	}
++}
++
++bool ElasticScroll::offerTouchWheel(Qt::ScrollPhase phase, int delta) {
++	if (!_customWheelProcess) {
++		return false;
++	}
++	const auto center = rect().center();
++	const auto pixels = _vertical ? QPoint(0, delta) : QPoint(delta, 0);
++	auto e = QWheelEvent(
++		center,
++		mapToGlobal(center),
++		pixels,
++		pixels,
++		Qt::NoButton,
++		Qt::NoModifier,
++		phase,
++		false,
++		Qt::MouseEventSynthesizedByApplication);
++	return _customWheelProcess(&e);
++}
++
+ void ElasticScroll::disableScroll(bool dis) {
+ 	_disabled = dis;
+ 	if (_disabled && _st.hiding) {
+@@ -1830,6 +1928,12 @@ void ElasticScroll::scrollTo(int toFrom, int toTill) {
+ 
+ void ElasticScroll::doSetOwnedWidget(object_ptr<QWidget> w) {
+ 	_touchOwnerGesture = false;
++	if (base::take(_touchArea)) {
++		_touchMaybePressing = false;
++	}
++	if (base::take(_touchMotion) != TouchMotion::None) {
++		_movement = Movement::None;
++	}
+ 	constexpr auto attribute = Qt::WA_AcceptTouchEvents;
+ 	if (_widget) {
+ 		_widget->removeEventFilter(this);
+diff --git a/ui/widgets/elastic_scroll.h b/ui/widgets/elastic_scroll.h
+index b0ee1b6c41f84ff539e6df882d0d7c2190bfc6c5..865fd5b4895fadf7976ba5326e382fde37c0e134 100644
+--- a/ui/widgets/elastic_scroll.h
++++ b/ui/widgets/elastic_scroll.h
+@@ -6,7 +6,7 @@
+ //
+ #pragma once
+ 
+-#include "ui/ui_touch_input.h"
++#include "ui/ui_touch_area.h"
+ #include "ui/widgets/scroll_area.h" // For helpers, like ScrollToRequest.
+ #include "ui/effects/animations.h"
+ #include "ui/widgets/smooth_wheel.h"
+@@ -201,6 +201,11 @@ public:
+ 	void touchScrollRelease();
+ 	void touchScrollFinish(bool cancelled = false);
+ 
++	[[nodiscard]] TouchRange touchRange() const;
++	[[nodiscard]] int touchPosition() const;
++	bool touchScrollTo(int position);
++	void touchMotion(TouchMotion motion);
++
+ 	enum class OverscrollType : uchar {
+ 		None,
+ 		Virtual,
+@@ -284,6 +289,7 @@ private:
+ 		WheelSource source = WheelSource::Wheel);
+ 	bool requestBottomContent(int delta);
+ 	void handleTouchEvent(QTouchEvent *e);
++	bool offerTouchWheel(Qt::ScrollPhase phase, int delta);
+ 
+ 	void updateState();
+ 	void setState(ScrollState state);
+@@ -298,7 +304,6 @@ private:
+ 	object_ptr<QWidget> doTakeWidget();
+ 
+ 	bool filterOutTouchEvent(QEvent *e);
+-	void touchHold();
+ 	void touchScrollTimer();
+ 	void touchScrollUpdated();
+ 	void sendWheelEvent(
+@@ -336,7 +341,6 @@ private:
+ 		int delta,
+ 		crl::time timestamp);
+ 	void overscrollSpringStart(int side);
+-	[[nodiscard]] float64 overscrollSpringPush() const;
+ 	void overscrollSpringUpdate();
+ 	void updateBarState();
+ 	void overscrollSpringFinish();
+@@ -350,7 +354,9 @@ private:
+ 	ScrollState _state;
+ 
+ 	base::Timer _touchTimer;
+-	TouchFlingTimer _touchScrollTimer;
++	base::Timer _touchScrollTimer;
++	std::unique_ptr<TouchArea> _touchArea;
++	TouchMotion _touchMotion = TouchMotion::None;
+ 	QPoint _touchStart;
+ 	QPoint _touchPreviousPosition;
+ 	QPoint _touchPosition;
+diff --git a/ui/widgets/scroll_area.cpp b/ui/widgets/scroll_area.cpp
+index e4c15114a486d26365add339e460a22498eace30..d904130adf054d33e304c29193ca912f9318dc96 100644
+--- a/ui/widgets/scroll_area.cpp
++++ b/ui/widgets/scroll_area.cpp
+@@ -441,27 +441,12 @@ ScrollArea::ScrollArea(
+ 
+ 	if (_touchEnabled) {
+ 		viewport()->setAttribute(Qt::WA_AcceptTouchEvents);
+-		_touchTimer.setCallback([=] { touchHold(); });
++		_touchTimer.setCallback([=] { _touchRightButton = true; });
+ 		_touchScrollTimer.setCallback([=] { touchScrollTimer(); });
+ 	}
+ }
+ 
+-void ScrollArea::touchHold() {
+-	if (!PhoneMode()) {
+-		_touchRightButton = true;
+-		return;
+-	}
+-	const auto weak = base::make_weak(this);
+-	if (SendTouchHold(this, _touchStart) && weak) {
+-		_touchPress = false;
+-	}
+-}
+-
+ void ScrollArea::touchDeaccelerate(int32 elapsed) {
+-	if (PhoneMode()) {
+-		_touchSpeed = TouchDecelerated(_touchSpeed, elapsed);
+-		return;
+-	}
+ 	int32 x = _touchSpeed.x();
+ 	int32 y = _touchSpeed.y();
+ 	_touchSpeed.setX((x == 0)
+@@ -484,6 +469,16 @@ void ScrollArea::scrolled() {
+ 	bool em = false;
+ 	int horizontalValue = horizontalScrollBar()->value();
+ 	int verticalValue = verticalScrollBar()->value();
++	const auto released = [](int stretch, int value, int max) {
++		return ((stretch < 0) && (value > 0))
++			|| ((stretch > 0) && (value < max));
++	};
++	if (released(_touchOverscroll.y(), verticalValue, scrollTopMax())) {
++		_touchOverscroll.setY(0);
++	}
++	if (released(_touchOverscroll.x(), horizontalValue, scrollLeftMax())) {
++		_touchOverscroll.setX(0);
++	}
+ 	if (_horizontalValue != horizontalValue) {
+ 		if (_disabled) {
+ 			horizontalScrollBar()->setValue(_horizontalValue);
+@@ -547,15 +542,12 @@ int ScrollArea::scrollTop() const {
+ 
+ void ScrollArea::touchScrollTimer() {
+ 	auto nowTime = crl::now();
+-	if (_touchScrollState == TouchScrollState::Acceleration && _touchWaitingAcceleration && (nowTime - _touchAccelerationTime) > TouchCatchDelay()) {
++	if (_touchScrollState == TouchScrollState::Acceleration && _touchWaitingAcceleration && (nowTime - _touchAccelerationTime) > 40) {
+ 		_touchScrollState = TouchScrollState::Manual;
+ 		touchResetSpeed();
+ 	} else if (_touchScrollState == TouchScrollState::Auto || _touchScrollState == TouchScrollState::Acceleration) {
+ 		int32 elapsed = int32(nowTime - _touchTime);
+ 		QPoint delta = _touchSpeed * elapsed / 1000;
+-		if (!TouchFlingStep(_touchSpeed, &elapsed, &delta)) {
+-			return;
+-		}
+ 		bool hasScrolled = touchScroll(delta);
+ 
+ 		if (_touchSpeed.isNull() || !hasScrolled) {
+@@ -563,11 +555,9 @@ void ScrollArea::touchScrollTimer() {
+ 			_touchScroll = false;
+ 			_touchScrollTimer.cancel();
+ 		} else {
+-			_touchTime += elapsed;
++			_touchTime = nowTime;
+ 		}
+ 		touchDeaccelerate(elapsed);
+-	} else {
+-		_touchScrollTimer.cancel();
+ 	}
+ }
+ 
+@@ -602,9 +592,8 @@ void ScrollArea::touchUpdateSpeed() {
+ 			} else {
+ 				// we average the speed to avoid strange effects with the last delta
+ 				if (!_touchSpeed.isNull()) {
+-					const auto limit = TouchFlickLimit();
+-					_touchSpeed.setX(std::clamp((_touchSpeed.x() / 4) + (newSpeedX * 3 / 4), -limit, +limit));
+-					_touchSpeed.setY(std::clamp((_touchSpeed.y() / 4) + (newSpeedY * 3 / 4), -limit, +limit));
++					_touchSpeed.setX(std::clamp((_touchSpeed.x() / 4) + (newSpeedX * 3 / 4), -kMaxScrollFlick, +kMaxScrollFlick));
++					_touchSpeed.setY(std::clamp((_touchSpeed.y() / 4) + (newSpeedY * 3 / 4), -kMaxScrollFlick, +kMaxScrollFlick));
+ 				} else {
+ 					_touchSpeed = QPoint(newSpeedX, newSpeedY);
+ 				}
+@@ -710,6 +699,22 @@ bool ScrollArea::filterOutTouchEvent(QEvent *e) {
+ }
+ 
+ void ScrollArea::touchEvent(QTouchEvent *e) {
++	if (PhoneMode()) {
++		if (!_touchArea) {
++			_touchArea = std::make_unique<TouchArea>(this, TouchScrollerHost{
++				.range = [=](Qt::Orientation axis) { return touchRange(axis); },
++				.position = [=](Qt::Orientation axis) {
++					return touchPosition(axis);
++				},
++				.scroll = [=](Qt::Orientation axis, int position) {
++					return touchScrollTo(axis, position);
++				},
++				.motion = [](Qt::Orientation, TouchMotion) {},
++			}, [=](bool pressing) { _touchMaybePressing = pressing; });
++		}
++		_touchArea->handle(e);
++		return;
++	}
+ 	if (!e->touchPoints().isEmpty()) {
+ 		_touchPrevPos = _touchPos;
+ 		_touchPos = e->touchPoints().cbegin()->screenPos().toPoint();
+@@ -764,8 +769,7 @@ void ScrollArea::touchEvent(QTouchEvent *e) {
+ 			if (_touchScrollState == TouchScrollState::Manual) {
+ 				_touchScrollState = TouchScrollState::Auto;
+ 				_touchPrevPosValid = false;
+-				_touchSpeed = TouchReleaseSpeed(_touchSpeed, _touchSpeedTime);
+-				_touchScrollTimer.start();
++				_touchScrollTimer.callEach(15);
+ 				_touchTime = crl::now();
+ 			} else if (_touchScrollState == TouchScrollState::Auto) {
+ 				_touchScrollState = TouchScrollState::Manual;
+@@ -816,6 +820,55 @@ void ScrollArea::touchScrollUpdated(const QPoint &screenPos) {
+ 	touchUpdateSpeed();
+ }
+ 
++TouchRange ScrollArea::touchRange(Qt::Orientation axis) const {
++	const auto vertical = (axis == Qt::Vertical);
++	const auto max = vertical ? scrollTopMax() : scrollLeftMax();
++	return {
++		.freeTill = float64(max),
++		.restTill = float64(max),
++		.viewport = float64(vertical ? height() : width()),
++		.bandFrom = (max > 0),
++		.bandTill = (max > 0),
++	};
++}
++
++int ScrollArea::touchPosition(Qt::Orientation axis) const {
++	return (axis == Qt::Vertical)
++		? (_verticalValue + _touchOverscroll.y())
++		: (_horizontalValue + _touchOverscroll.x());
++}
++
++bool ScrollArea::touchScrollTo(Qt::Orientation axis, int position) {
++	if (_disabled) {
++		return false;
++	}
++	const auto vertical = (axis == Qt::Vertical);
++	const auto max = vertical ? scrollTopMax() : scrollLeftMax();
++	const auto value = std::clamp(position, 0, max);
++	const auto was = std::exchange(
++		_touchOverscroll,
++		vertical ? QPoint(0, position - value) : QPoint(position - value, 0));
++	const auto weak = base::make_weak(this);
++	if (vertical) {
++		scrollToY(value);
++	} else {
++		horizontalScrollBar()->setValue(value);
++	}
++	const auto inner = weak ? widget() : nullptr;
++	if (!inner || (_touchOverscroll.isNull() && was.isNull())) {
++		return true;
++	} else if (vertical) {
++		inner->move(inner->x(), -position);
++	} else {
++		inner->move(
++			((layoutDirection() == Qt::RightToLeft)
++				? (viewport()->width() - inner->width() + position)
++				: -position),
++			inner->y());
++	}
++	return true;
++}
++
+ void ScrollArea::disableScroll(bool dis) {
+ 	_disabled = dis;
+ 	if (_disabled && _st.hiding) {
+@@ -953,6 +1006,10 @@ void ScrollArea::scrollToY(int toTop, int toBottom) {
+ }
+ 
+ void ScrollArea::doSetOwnedWidget(object_ptr<QWidget> w) {
++	if (base::take(_touchArea)) {
++		_touchMaybePressing = false;
++		_touchOverscroll = QPoint();
++	}
+ 	if (widget() && _touchEnabled) {
+ 		widget()->removeEventFilter(this);
+ 		if (!_widgetAcceptsTouch) widget()->setAttribute(Qt::WA_AcceptTouchEvents, false);
+diff --git a/ui/widgets/scroll_area.h b/ui/widgets/scroll_area.h
+index 6ce007a9b614b3b9e4b716848d9fb2b62f02954a..8828b4916fa98fb033106a77353b39d236d95870 100644
+--- a/ui/widgets/scroll_area.h
++++ b/ui/widgets/scroll_area.h
+@@ -6,7 +6,7 @@
+ //
+ #pragma once
+ 
+-#include "ui/ui_touch_input.h"
++#include "ui/ui_touch_area.h"
+ #include "ui/rp_widget.h"
+ #include "ui/ui_utility.h"
+ #include "ui/effects/animations.h"
+@@ -232,11 +232,14 @@ private:
+ 	object_ptr<QWidget> doTakeWidget();
+ 
+ 	bool filterOutTouchEvent(QEvent *e);
+-	void touchHold();
+ 	void touchScrollTimer();
+ 	bool touchScroll(const QPoint &delta);
+ 	void touchScrollUpdated(const QPoint &screenPos);
+ 
++	[[nodiscard]] TouchRange touchRange(Qt::Orientation axis) const;
++	[[nodiscard]] int touchPosition(Qt::Orientation axis) const;
++	bool touchScrollTo(Qt::Orientation axis, int position);
++
+ 	void touchResetSpeed();
+ 	void touchUpdateSpeed();
+ 	void touchDeaccelerate(int32 elapsed);
+@@ -264,7 +267,9 @@ private:
+ 	crl::time _touchSpeedTime = 0;
+ 	crl::time _touchAccelerationTime = 0;
+ 	crl::time _touchTime = 0;
+-	TouchFlingTimer _touchScrollTimer;
++	base::Timer _touchScrollTimer;
++	std::unique_ptr<TouchArea> _touchArea;
++	QPoint _touchOverscroll;
+ 
+ 	Fn<bool(not_null<QWheelEvent*>)> _customWheelProcess;
+ 	SmoothWheel _smoothWheel;
