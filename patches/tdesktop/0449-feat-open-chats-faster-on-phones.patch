@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Tue, 29 Dec 2026 14:32:49 +0300
+Subject: [PATCH] feat: open chats faster on phones
+
+---
+ .../platform/mobile/lifecycle_mobile.cpp      |   3 +
+ .../SourceFiles/tele/mobile/list_layers.cpp   |  18 +++
+ .../0009-reuse-staging-buffers.patch          | 118 ++++++++++++++++++
+ 3 files changed, 139 insertions(+)
+ create mode 100644 Telegram/build/ios/qt_patches/0009-reuse-staging-buffers.patch
+
+diff --git a/Telegram/SourceFiles/platform/mobile/lifecycle_mobile.cpp b/Telegram/SourceFiles/platform/mobile/lifecycle_mobile.cpp
+index 327e79f414f209f78f8bfcec9e69f4479086ec5f..51eb065ebcece2cc96d9595ec61d677e92bf451b 100644
+--- a/Telegram/SourceFiles/platform/mobile/lifecycle_mobile.cpp
++++ b/Telegram/SourceFiles/platform/mobile/lifecycle_mobile.cpp
+@@ -39,6 +39,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "ui/cached_shapes.h"
+ #include "ui/text/text.h"
+ #include "ui/text/text_shaper.h"
++#include "ui/widgets/scroll_layer.h"
+ #include "wallet/wallet_session.h"
+ #include "wallet/wallet_vault.h"
+ #include "window/window_controller.h"
+@@ -136,6 +137,7 @@ void ReleaseMemory() {
+ 	Ui::Text::DefaultSpoilerCache()->reset();
+ 	Ui::Text::ClearShapedLines();
+ 	Ui::ClearCachedShapes();
++	Ui::ScrollLayer::ReleaseMemory();
+ 	QPixmapCache::clear();
+ 	Lottie::ReleaseLoopFrames();
+ 	Core::App().clearEmojiSourceImages();
+@@ -259,6 +261,7 @@ void Lifecycle::enterBackground() {
+ 	SaveDrafts();
+ 	_unsent.keep();
+ 	SaveEverything();
++	Ui::ScrollLayer::ReleaseMemory();
+ 	_timer.callEach(kTickInterval);
+ 	LOG(("App Info: Entered background in %1 ms."
+ 		).arg(crl::now() - started));
+diff --git a/Telegram/SourceFiles/tele/mobile/list_layers.cpp b/Telegram/SourceFiles/tele/mobile/list_layers.cpp
+index 3a088b97bfc03cb7072f97f0caef2ab9b5dc95cb..9e880140c47d9a43fc729f9af0da91a5195661ba 100644
+--- a/Telegram/SourceFiles/tele/mobile/list_layers.cpp
++++ b/Telegram/SourceFiles/tele/mobile/list_layers.cpp
+@@ -65,6 +65,23 @@ struct UnderKey {
+ 	return result;
+ }
+ 
++[[nodiscard]] std::optional<Ui::ScrollLayerUnderKey> ShareUnder(
++		const UnderKey &key) {
++	if (!key.color && (key.shown < 1. || key.waiting || !key.now)) {
++		return std::nullopt;
++	}
++	const auto pack = [](int a, int b) {
++		return (uint64(uint32(a)) << 32) | uint32(b);
++	};
++	return Ui::ScrollLayerUnderKey{
++		pack(key.fill.width(), key.fill.height()),
++		pack(key.shift.x(), key.shift.y()),
++		key.color,
++		uint64(key.now),
++		uint64(key.prepared),
++	};
++}
++
+ void RepaintAtMidnight(
+ 		not_null<Ui::ScrollLayer*> layer,
+ 		rpl::lifetime &lifetime) {
+@@ -118,6 +135,7 @@ void SetupChatLayer(ChatLayerArgs &&args) {
+ 					args.section,
+ 					clip.translated(shift));
+ 			},
++			.underShared = [=] { return ShareUnder(*key); },
+ 			.floating = [=] { return list->floatingParts(); },
+ 			.paintFloating = [=](QPainter &p, QRect clip) {
+ 				list->paintFloating(p, clip);
+diff --git a/Telegram/build/ios/qt_patches/0009-reuse-staging-buffers.patch b/Telegram/build/ios/qt_patches/0009-reuse-staging-buffers.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..faab87aea8874c9f47d751c22e2adb238fe484e8
+--- /dev/null
++++ b/Telegram/build/ios/qt_patches/0009-reuse-staging-buffers.patch
+@@ -0,0 +1,118 @@
++diff --git a/src/gui/rhi/qrhimetal.mm b/src/gui/rhi/qrhimetal.mm
++--- a/src/gui/rhi/qrhimetal.mm
+++++ b/src/gui/rhi/qrhimetal.mm
++@@ -291,6 +291,22 @@ struct QRhiMetalData
++     static const int TEXBUF_ALIGN = 256; // probably not accurate
++ 
++     QHash<QRhiShaderStage, QMetalShader> shaderCache;
+++
+++    struct FreeStagingBuffer {
+++        id<MTLBuffer> buffer;
+++        quint64 usedInFrame;
+++    };
+++    static constexpr NSUInteger MIN_REUSED_STAGING_SIZE = 64 * 1024;
+++    static constexpr NSUInteger MAX_REUSED_STAGING_SIZE = 6 * 1024 * 1024;
+++    static constexpr NSUInteger MAX_FREE_STAGING_BYTES = 16 * 1024 * 1024;
+++    static constexpr quint64 STAGING_KEPT_FRAMES = 30;
+++    QVarLengthArray<FreeStagingBuffer, 16> freeStagingBuffers;
+++    NSUInteger freeStagingBytes = 0;
+++    quint64 stagingFrame = 0;
+++
+++    id<MTLBuffer> takeStagingBuffer(NSUInteger size);
+++    void returnStagingBuffer(id<MTLBuffer> buffer);
+++    void releaseFreeStagingBuffers(quint64 keptFrames);
++ };
++ 
++ Q_DECLARE_TYPEINFO(QRhiMetalData::DeferredReleaseEntry, Q_RELOCATABLE_TYPE);
++@@ -695,9 +711,55 @@ bool QRhiMetal::create(QRhi::Flags flags)
++     return true;
++ }
++ 
+++id<MTLBuffer> QRhiMetalData::takeStagingBuffer(NSUInteger size)
+++{
+++    if (size < MIN_REUSED_STAGING_SIZE || size > MAX_REUSED_STAGING_SIZE)
+++        return [dev newBufferWithLength: size options: MTLResourceStorageModeShared];
+++
+++    qsizetype best = -1;
+++    for (qsizetype i = 0; i < freeStagingBuffers.size(); ++i) {
+++        const NSUInteger length = [freeStagingBuffers[i].buffer length];
+++        if (length >= size && (best < 0 || length < [freeStagingBuffers[best].buffer length]))
+++            best = i;
+++    }
+++    if (best >= 0) {
+++        id<MTLBuffer> buffer = freeStagingBuffers[best].buffer;
+++        freeStagingBytes -= [buffer length];
+++        freeStagingBuffers.remove(best);
+++        return buffer;
+++    }
+++    return [dev newBufferWithLength: aligned<NSUInteger>(size, MIN_REUSED_STAGING_SIZE)
+++                            options: MTLResourceStorageModeShared];
+++}
+++
+++void QRhiMetalData::returnStagingBuffer(id<MTLBuffer> buffer)
+++{
+++    const NSUInteger length = [buffer length];
+++    if (length < MIN_REUSED_STAGING_SIZE || length > MAX_REUSED_STAGING_SIZE
+++            || freeStagingBytes + length > MAX_FREE_STAGING_BYTES) {
+++        [buffer release];
+++        return;
+++    }
+++    freeStagingBytes += length;
+++    freeStagingBuffers.append({ buffer, stagingFrame });
+++}
+++
+++void QRhiMetalData::releaseFreeStagingBuffers(quint64 keptFrames)
+++{
+++    for (qsizetype i = freeStagingBuffers.size() - 1; i >= 0; --i) {
+++        const FreeStagingBuffer &entry(freeStagingBuffers[i]);
+++        if (stagingFrame - entry.usedInFrame >= keptFrames) {
+++            freeStagingBytes -= [entry.buffer length];
+++            [entry.buffer release];
+++            freeStagingBuffers.remove(i);
+++        }
+++    }
+++}
+++
++ void QRhiMetal::destroy()
++ {
++     executeDeferredReleases(true);
+++    d->releaseFreeStagingBuffers(0);
++     finishActiveReadbacks(true);
++ 
++     for (QMetalShader &s : d->shaderCache)
++@@ -1015,6 +1077,7 @@ void QRhiMetal::releaseCachedResources()
++         s.destroy();
++ 
++     d->shaderCache.clear();
+++    d->releaseFreeStagingBuffers(0);
++ }
++ 
++ bool QRhiMetal::isDeviceLost() const
++@@ -2859,6 +2922,8 @@ QRhi::FrameOpResult QRhiMetal::beginFrame(QRhiSwapChain *swapChain, QRhi::BeginF
++     if (swapChainD->ds)
++         swapChainD->ds->lastActiveFrameSlot = currentFrameSlot;
++ 
+++    ++d->stagingFrame;
+++    d->releaseFreeStagingBuffers(QRhiMetalData::STAGING_KEPT_FRAMES);
++     executeDeferredReleases();
++     swapChainD->cbWrapper.resetState(swapChainD->d->lastGpuTime[currentFrameSlot]);
++     swapChainD->d->lastGpuTime[currentFrameSlot] = 0;
++@@ -3315,8 +3380,7 @@ void QRhiMetal::enqueueResourceUpdates(QRhiCommandBuffer *cb, QRhiResourceUpdate
++ 
++             ensureBlit();
++             Q_ASSERT(!utexD->d->stagingBuf[currentFrameSlot]);
++-            utexD->d->stagingBuf[currentFrameSlot] = [d->dev newBufferWithLength: NSUInteger(stagingSize)
++-                        options: MTLResourceStorageModeShared];
+++            utexD->d->stagingBuf[currentFrameSlot] = d->takeStagingBuffer(NSUInteger(stagingSize));
++ 
++             void *mp = [utexD->d->stagingBuf[currentFrameSlot] contents];
++             qsizetype curOfs = 0;
++@@ -3750,7 +3814,7 @@ void QRhiMetal::executeDeferredReleases(bool forced)
++                 qrhimtl_releaseSampler(e);
++                 break;
++             case QRhiMetalData::DeferredReleaseEntry::StagingBuffer:
++-                [e.stagingBuffer.buffer release];
+++                d->returnStagingBuffer(e.stagingBuffer.buffer);
++                 break;
++             case QRhiMetalData::DeferredReleaseEntry::GraphicsPipeline:
++                 [e.graphicsPipeline.pipelineState release];
