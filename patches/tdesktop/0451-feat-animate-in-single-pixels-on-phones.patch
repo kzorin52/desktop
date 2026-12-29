@@ -1,0 +1,903 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Tue, 29 Dec 2026 16:35:29 +0300
+Subject: [PATCH] feat: animate in single pixels on phones
+
+---
+ .../SourceFiles/dialogs/dialogs_widget.cpp    | 11 ++-
+ .../history/history_inner_widget.cpp          |  5 +-
+ .../history/view/history_view_list_widget.cpp | 41 +++++++++-
+ .../history/view/history_view_list_widget.h   |  3 +
+ .../history/view/history_view_message.cpp     |  4 +-
+ .../view/history_view_service_message.cpp     |  4 +-
+ .../media/view/media_view_overlay_rhi.cpp     | 14 +++-
+ .../media/view/media_view_overlay_rhi.h       |  4 +-
+ .../SourceFiles/tele/mobile/page_motion.cpp   | 76 ++++++++++---------
+ .../SourceFiles/tele/mobile/touch_input.cpp   |  7 +-
+ Telegram/SourceFiles/tgw/tgw_scroll.cpp       | 45 +++++++++--
+ Telegram/SourceFiles/tgw/tgw_scroll.h         | 11 ++-
+ .../SourceFiles/ui/controls/swipe_handler.cpp | 10 ++-
+ .../ui/controls/swipe_handler_data.h          |  6 +-
+ .../message_sending_animation_controller.cpp  |  1 +
+ .../message_sending_animation_controller.h    |  4 +-
+ .../ui/effects/message_sending_history.cpp    | 16 +++-
+ .../ui/effects/message_sending_history.h      |  5 +-
+ .../effects/message_sending_text_flight.cpp   | 35 ++++++---
+ .../ui/effects/message_sending_text_flight.h  |  1 +
+ 20 files changed, 220 insertions(+), 83 deletions(-)
+
+diff --git a/Telegram/SourceFiles/dialogs/dialogs_widget.cpp b/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
+index f6fdf7f29d2936980d480b272ce022fc92b4087e..0a78440c33f37ee7db8e5d422930c68e1d49c2e1 100644
+--- a/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
++++ b/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
+@@ -2981,16 +2981,19 @@ void Widget::scrollToDefault(bool verytop) {
+ 	startScrollUpButtonAnimation(false);
+ 
+ 	const auto scroll = [=] {
+-		const auto animated
+-			= int(base::SafeRound(_scrollToAnimation.value(scrollTo)));
++		const auto value = _scrollToAnimation.value(scrollTo);
++		const auto animated = int(base::SafeRound(value));
+ 		const auto animatedDelta = animated - scrollTo;
+ 		const auto realDelta = _scroll->scrollTop() - scrollTo;
+ 		if (base::OppositeSigns(realDelta, animatedDelta)) {
+ 			// We scrolled manually to the other side of target 'scrollTo'.
+ 			_scrollToAnimation.stop();
+-		} else if (std::abs(realDelta) > std::abs(animatedDelta)) {
++		} else if (std::abs(realDelta) >= std::abs(animatedDelta)) {
+ 			// We scroll by animation only if it gets us closer to target.
+-			_scroll->scrollToY(animated);
++			if (realDelta != animatedDelta) {
++				_scroll->scrollToY(animated);
++			}
++			_scroll->showRemainder(value - animated);
+ 		}
+ 	};
+ 
+diff --git a/Telegram/SourceFiles/history/history_inner_widget.cpp b/Telegram/SourceFiles/history/history_inner_widget.cpp
+index 4368294074899223de506c98afcb068024c3bf45..379585e510358c5914af206bd4ac056ebf2d83cc 100644
+--- a/Telegram/SourceFiles/history/history_inner_widget.cpp
++++ b/Telegram/SourceFiles/history/history_inner_widget.cpp
+@@ -1963,9 +1963,10 @@ void HistoryInner::paintChatOverlay(
+ 				p.translate(shift, 0);
+ 				update(
+ 					QRect(
+-						st::historyPhotoLeft + std::min(shift, 0),
++						st::historyPhotoLeft
++							+ int(std::floor(std::min(shift, 0.))),
+ 						userpicTop,
+-						st::msgPhotoSize + std::abs(shift),
++						st::msgPhotoSize + int(std::ceil(std::abs(shift))),
+ 						st::msgPhotoSize));
+ 			}
+ 			if (const auto from = item->displayFrom()) {
+diff --git a/Telegram/SourceFiles/history/view/history_view_list_widget.cpp b/Telegram/SourceFiles/history/view/history_view_list_widget.cpp
+index 881b4209fe4e74c222ce7eccf71fd61f513f63fc..948a1ef6b019cef575a8854a91751ef5110638e9 100644
+--- a/Telegram/SourceFiles/history/view/history_view_list_widget.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_list_widget.cpp
+@@ -1353,10 +1353,21 @@ void ListWidget::scrollTo(
+ 	const auto inputs = [=] {
+ 		return Tgw::ListScroll::Inputs(this);
+ 	};
++	const auto carryRest = [=] {
++		if (_scrollLayer && _scrollLayer->active()) {
++			_scrollToFlight.carryRest(
++				_scrollLayer->remainder() - _itemsRevealRest,
++				[=](float64 rest) {
++					_scrollToRest = rest;
++					showRests();
++				});
++		}
++	};
+ 	if (delta > 0 && scrollTop == height() - (_visibleBottom - _visibleTop)) {
+ 		// Animated scroll to bottom.
+ 		_scrollToBottomAnimation = true;
+ 		_scrollToFlight.start(-delta, 0, consumed, consumed(), inputs, nullptr);
++		carryRest();
+ 		_scrollToFlight.animate(
+ 			&_scrollToAnimation,
+ 			[=] { scrollToAnimationCallback(FullMsgId(), 0); },
+@@ -1389,6 +1400,7 @@ void ListWidget::scrollTo(
+ 		count,
+ 		inputs,
+ 		std::move(placement));
++	carryRest();
+ 	_scrollToFlight.animate(
+ 		&_scrollToAnimation,
+ 		[=] { scrollToAnimationCallback(attachToId, relativeFinish); },
+@@ -3405,6 +3417,12 @@ auto ListWidget::startMessageSendingAnimation(
+ 		.revealChanges = _itemsRevealHeightChanges.events(),
+ 		.view = [=] { return viewForItem(item); },
+ 		.paintContext = [=] { return preparePaintContext({}); },
++		.remainder = (_scrollLayer && _scrollLayer->active())
++			? Fn<float64()>([=] {
++				return _scrollLayer->remainderPixels()
++					/ float64(style::DevicePixelRatio());
++			})
++			: nullptr,
+ 	}, textFlightOnly);
+ }
+ 
+@@ -3419,20 +3437,26 @@ void ListWidget::showPremiumStickerTooltip(
+ 
+ void ListWidget::revealItemsCallback() {
+ 	auto revealHeight = _itemRevealLift.revealHeight();
++	auto exactHeight = float64(revealHeight);
+ 	for (auto i = begin(_itemRevealAnimations)
+ 		; i != end(_itemRevealAnimations);) {
+ 		if (!i->second.animation.animating()) {
+ 			i = _itemRevealAnimations.erase(i);
+ 		} else {
+ 			revealHeight += i->second.current();
++			exactHeight += i->second.exact();
+ 			++i;
+ 		}
+ 	}
++	const auto wasRest = std::exchange(
++		_itemsRevealRest,
++		std::clamp(revealHeight - exactHeight, -0.5, 0.5));
+ 	if (_itemsRevealHeight != revealHeight) {
+ 		updateVisibleTopItem();
+ 		if (_visibleTopItem) {
+ 			// We're not at the bottom.
+ 			revealHeight = 0;
++			_itemsRevealRest = 0.;
+ 			_itemRevealAnimations.clear();
+ 			_itemRevealLift = {};
+ 		}
+@@ -3452,11 +3476,23 @@ void ListWidget::revealItemsCallback() {
+ 		update();
+ 		restoreScrollPosition();
+ 		updateVisibleTopItem();
++		if (_itemsRevealRest || wasRest) {
++			showRests();
++		}
+ 
+ 		if (!_itemsRevealHeight) {
+ 			mouseActionUpdate(QCursor::pos());
+ 		}
+ 		_itemsRevealHeightChanges.fire({});
++	} else if (_itemsRevealRest != wasRest) {
++		showRests();
++	}
++}
++
++void ListWidget::showRests() {
++	if (_scrollLayer) {
++		_scrollLayer->showRemainder(_itemsRevealRest
++			+ (_scrollToAnimation.animating() ? _scrollToRest : 0.));
+ 	}
+ }
+ 
+@@ -4196,9 +4232,10 @@ void ListWidget::paintUserpics(
+ 				p.translate(shift, 0);
+ 				update(
+ 					QRect(
+-						st::historyPhotoLeft + std::min(shift, 0),
++						st::historyPhotoLeft
++							+ int(std::floor(std::min(shift, 0.))),
+ 						userpicTop,
+-						st::msgPhotoSize + std::abs(shift),
++						st::msgPhotoSize + int(std::ceil(std::abs(shift))),
+ 						st::msgPhotoSize));
+ 			}
+ 			if (const auto from = view->displayFrom()) {
+diff --git a/Telegram/SourceFiles/history/view/history_view_list_widget.h b/Telegram/SourceFiles/history/view/history_view_list_widget.h
+index 6fac40840085b4bd2abd8252b600c82f57e82e26..10048d18d3e95a12ffa90c11bbbf59d4dc0b0e30 100644
+--- a/Telegram/SourceFiles/history/view/history_view_list_widget.h
++++ b/Telegram/SourceFiles/history/view/history_view_list_widget.h
+@@ -690,6 +690,7 @@ protected:
+ 	void paintEvent(QPaintEvent *e) override;
+ 	[[nodiscard]] int forumThreadBarsSkip() const;
+ 	[[nodiscard]] int scrolledPixels() const;
++	void showRests();
+ 	[[nodiscard]] bool userpicStuck(int userpicTop) const;
+ 	[[nodiscard]] bool dateStuck(int dateTop) const;
+ 	[[nodiscard]] bool dateFloatsInPlace(
+@@ -1138,6 +1139,7 @@ private:
+ 	SendingLanding _sendingLanding;
+ 	base::Timer _sendingLandingTimer;
+ 	int _itemsRevealHeight = 0;
++	float64 _itemsRevealRest = 0.;
+ 	rpl::event_stream<> _itemsRevealHeightChanges;
+ 	base::flat_set<not_null<const HistoryItem*>> _animatedStickersPlayed;
+ 	base::flat_map<not_null<PeerData*>, Ui::PeerUserpicView> _userpics;
+@@ -1173,6 +1175,7 @@ private:
+ 	ScrollTopState _scrollTopState;
+ 	Tgw::ScrollFlight _scrollToFlight;
+ 	Ui::Animations::Simple _scrollToAnimation;
++	float64 _scrollToRest = 0.;
+ 	bool _scrollToBottomAnimation = false;
+ 	Fn<bool()> _overrideInitialScroll;
+ 	std::optional<KeptPosition> _kept;
+diff --git a/Telegram/SourceFiles/history/view/history_view_message.cpp b/Telegram/SourceFiles/history/view/history_view_message.cpp
+index aee1bf0ee546918805059a0dc9a14cd51cf012aa..c4b83f973d77132a67400a5f3fd18c5574e4a4f9 100644
+--- a/Telegram/SourceFiles/history/view/history_view_message.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_message.cpp
+@@ -2469,7 +2469,9 @@ void Message::draw(QPainter &p, PaintContext context) const {
+ 	if (gestureShift) {
+ 		p.translate(-gestureShift, 0);
+ 		if (context.reactionInfo && context.reactionInfo->effectPaint) {
+-			context.reactionInfo->effectOffset += QPoint(gestureShift, 0);
++			context.reactionInfo->effectOffset += QPoint(
++				int(base::SafeRound(gestureShift)),
++				0);
+ 		}
+ 		paintSwipeReplyIcon(p, context, g);
+ 	}
+diff --git a/Telegram/SourceFiles/history/view/history_view_service_message.cpp b/Telegram/SourceFiles/history/view/history_view_service_message.cpp
+index 2c9a6a1a3c0eb49111b4c066e8118eb0bb9aab20..c4b6c76b124c551b366d10fe912286b95b1855d7 100644
+--- a/Telegram/SourceFiles/history/view/history_view_service_message.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_service_message.cpp
+@@ -784,7 +784,9 @@ void Service::draw(QPainter &p, PaintContext context) const {
+ 	if (gestureShift) {
+ 		p.translate(-gestureShift, 0);
+ 		if (context.reactionInfo && context.reactionInfo->effectPaint) {
+-			context.reactionInfo->effectOffset += QPoint(gestureShift, 0);
++			context.reactionInfo->effectOffset += QPoint(
++				int(base::SafeRound(gestureShift)),
++				0);
+ 		}
+ 		const auto blockWidth = std::max(
+ 			onlyMedia ? 0 : std::min(maxWidth(), block.width()),
+diff --git a/Telegram/SourceFiles/media/view/media_view_overlay_rhi.cpp b/Telegram/SourceFiles/media/view/media_view_overlay_rhi.cpp
+index ee44c08f41502c5535a04bb26efe22c7a2a237a7..98ed9fff7c236046306ebd728fe09934c4edb24c 100644
+--- a/Telegram/SourceFiles/media/view/media_view_overlay_rhi.cpp
++++ b/Telegram/SourceFiles/media/view/media_view_overlay_rhi.cpp
+@@ -828,11 +828,17 @@ void OverlayWidget::RendererRhi::drawTexturedQuad(
+ 	});
+ }
+ 
++float64 OverlayWidget::RendererRhi::pageShiftRest() const {
++	const auto shift = _owner->_phonePageShift;
++	return shift - base::SafeRound(shift);
++}
++
+ void OverlayWidget::RendererRhi::paintUsingRaster(
+ 		QRect rect,
+ 		Fn<void(QPainter&)> method,
+ 		bool transparent,
+-		float opacity) {
++		float opacity,
++		float64 shift) {
+ 	if (!_initialized) {
+ 		return;
+ 	}
+@@ -858,7 +864,7 @@ void OverlayWidget::RendererRhi::paintUsingRaster(
+ 			QRhiTextureUploadEntry(0, 0,
+ 				QRhiTextureSubresourceUploadDescription(raster))));
+ 
+-	const auto rRect = transformRect(rect);
++	const auto rRect = transformRect(QRectF(rect).translated(shift, 0.));
+ 	const float coords[] = {
+ 		rRect.left(), rRect.bottom(),
+ 		0.f, 0.f,
+@@ -1648,7 +1654,7 @@ void OverlayWidget::RendererRhi::paintRadialLoading(
+ 		const auto newInner = QRect(QPoint(), inner.size());
+ 		_owner->paintRadialLoadingContent(p, newInner, radial, radialOpacity);
+ 	};
+-	paintUsingRaster(inner, paintContent, true);
++	paintUsingRaster(inner, paintContent, true, 1.f, pageShiftRest());
+ }
+ 
+ void OverlayWidget::RendererRhi::paintThemePreview(QRect outer) {
+@@ -1672,7 +1678,7 @@ void OverlayWidget::RendererRhi::paintDocumentBubble(
+ 		const auto newIcon = icon.translated(-outer.topLeft());
+ 		_owner->paintDocumentBubbleContent(p, newOuter, newIcon, newOuter);
+ 	};
+-	paintUsingRaster(outer, paintContent, true);
++	paintUsingRaster(outer, paintContent, true, 1.f, pageShiftRest());
+ }
+ 
+ void OverlayWidget::RendererRhi::paintSaveMsg(QRect outer) {
+diff --git a/Telegram/SourceFiles/media/view/media_view_overlay_rhi.h b/Telegram/SourceFiles/media/view/media_view_overlay_rhi.h
+index e2fe246d57b5b8b523d98f0ef3b4783cad6f2bc8..0d7c699e782ba8470719e1cd474e41b3a42fc57a 100644
+--- a/Telegram/SourceFiles/media/view/media_view_overlay_rhi.h
++++ b/Telegram/SourceFiles/media/view/media_view_overlay_rhi.h
+@@ -125,7 +125,9 @@ private:
+ 		QRect rect,
+ 		Fn<void(QPainter&)> method,
+ 		bool transparent = false,
+-		float opacity = 1.f);
++		float opacity = 1.f,
++		float64 shift = 0.);
++	[[nodiscard]] float64 pageShiftRest() const;
+ 
+ 	[[nodiscard]] Ui::GL::Rect transformRect(const QRect &raster) const;
+ 	[[nodiscard]] Ui::GL::Rect transformRect(const QRectF &raster) const;
+diff --git a/Telegram/SourceFiles/tele/mobile/page_motion.cpp b/Telegram/SourceFiles/tele/mobile/page_motion.cpp
+index 236a23845b007a94bcd84c9a1b1477e965fbcca8..9157c0a5110b3be836580c5b36f4a2f7ecb25a97 100644
+--- a/Telegram/SourceFiles/tele/mobile/page_motion.cpp
++++ b/Telegram/SourceFiles/tele/mobile/page_motion.cpp
+@@ -173,9 +173,9 @@ public:
+ 
+ private:
+ 	struct Parts {
+-		Fn<void(bool over, QRect to, QPoint from)> page;
+-		Fn<void(QRect to, QColor color)> dim;
+-		Fn<void(QRect to, float64 opacity)> shadow;
++		Fn<void(bool over, QRectF to, QPointF from)> page;
++		Fn<void(QRectF to, QColor color)> dim;
++		Fn<void(QRectF to, float64 opacity)> shadow;
+ 	};
+ 
+ 	void paintEvent(QPaintEvent *e) override;
+@@ -613,29 +613,29 @@ void Motion::markShown() {
+ std::vector<Ui::Rhi::LayerQuad> Motion::quads() const {
+ 	auto result = std::vector<Ui::Rhi::LayerQuad>();
+ 	enumerate({
+-		.page = [&](bool over, QRect to, QPoint from) {
++		.page = [&](bool over, QRectF to, QPointF from) {
+ 			result.push_back({
+ 				.texture = over ? kOverTexture : kUnderTexture,
+-				.to = QRectF(to),
+-				.from = QRectF(QRect(from, to.size())),
++				.to = to,
++				.from = QRectF(from, to.size()),
+ 				.blend = false,
+ 			});
+ 		},
+-		.dim = [&](QRect to, QColor color) {
++		.dim = [&](QRectF to, QColor color) {
+ 			result.push_back({
+-				.to = QRectF(to),
++				.to = to,
+ 				.from = QRectF(0., 0., 1., 1.),
+ 				.color = color,
+ 			});
+ 		},
+-		.shadow = [&](QRect to, float64 opacity) {
++		.shadow = [&](QRectF to, float64 opacity) {
+ 			const auto size = st::slideShadow.size()
+ 				* style::DevicePixelRatio();
+ 			auto color = QColor(255, 255, 255);
+ 			color.setAlphaF(opacity);
+ 			result.push_back({
+ 				.texture = kShadowTexture,
+-				.to = QRectF(to),
++				.to = to,
+ 				.from = QRectF(QRect(QPoint(), size)),
+ 				.color = color,
+ 			});
+@@ -646,15 +646,17 @@ std::vector<Ui::Rhi::LayerQuad> Motion::quads() const {
+ 
+ void Motion::enumerate(const Parts &parts) const {
+ 	const auto ratio = style::DevicePixelRatio();
+-	const auto full = size() * ratio;
++	const auto full = QSizeF(size() * ratio);
+ 	const auto progress = _state.value;
++	const auto place = [&](float64 position) {
++		return _layer ? position : base::SafeRound(position);
++	};
+ 	if (_kind == MotionKind::Menu) {
+-		const auto hidden = int(base::SafeRound(
+-			_overSize.width() * progress));
++		const auto hidden = place(_overSize.width() * progress);
+ 		const auto shown = _overSize.width() - hidden;
+-		const auto rest = QRect(
++		const auto rest = QRectF(
+ 			shown,
+-			0,
++			0.,
+ 			full.width() - shown,
+ 			full.height());
+ 		parts.page(false, rest, rest.topLeft());
+@@ -663,37 +665,39 @@ void Motion::enumerate(const Parts &parts) const {
+ 		parts.dim(rest, dim);
+ 		parts.page(
+ 			true,
+-			QRect(0, 0, shown, _overSize.height()),
+-			QPoint(hidden, 0));
++			QRectF(0., 0., shown, _overSize.height()),
++			QPointF(hidden, 0.));
+ 		return;
+ 	}
+-	const auto left = int(base::SafeRound(full.width() * progress));
++	const auto left = place(full.width() * progress);
+ 	if (_kind == MotionKind::Layer) {
+-		parts.page(false, QRect(QPoint(), full), QPoint());
++		parts.page(false, QRectF(QPointF(), full), QPointF());
+ 		auto dim = st::layerBg->c;
+ 		dim.setAlphaF(dim.alphaF() * (1. - progress));
+-		parts.dim(QRect(QPoint(), full), dim);
++		parts.dim(QRectF(QPointF(), full), dim);
+ 		parts.page(
+ 			true,
+-			QRect(_position * ratio + QPoint(left, 0), _overSize),
+-			QPoint());
++			QRectF(
++				QPointF(_position * ratio) + QPointF(left, 0.),
++				QSizeF(_overSize)),
++			QPointF());
+ 		return;
+ 	}
+ 	const auto flat = (_kind == MotionKind::Tabs);
+ 	if (left > 0) {
+-		const auto offset = int(base::SafeRound(
+-			full.width() * (1. - progress) * (flat ? 1. : kParallax)));
+-		const auto to = QRect(0, 0, left, full.height());
+-		parts.page(false, to, QPoint(offset, 0));
++		const auto offset = place(
++			full.width() * (1. - progress) * (flat ? 1. : kParallax));
++		const auto to = QRectF(0., 0., left, full.height());
++		parts.page(false, to, QPointF(offset, 0.));
+ 		if (!flat) {
+ 			parts.dim(
+ 				to,
+ 				QColor(0, 0, 0, int(255 * kDim * (1. - progress))));
+ 			const auto shadow = st::slideShadow.width();
+ 			parts.shadow(
+-				QRect(
+-					(left / ratio - shadow) * ratio,
+-					0,
++				QRectF(
++					left - shadow * ratio,
++					0.,
+ 					shadow * ratio,
+ 					full.height()),
+ 				1. - progress);
+@@ -702,8 +706,8 @@ void Motion::enumerate(const Parts &parts) const {
+ 	if (left < full.width()) {
+ 		parts.page(
+ 			true,
+-			QRect(left, 0, full.width() - left, full.height()),
+-			QPoint());
++			QRectF(left, 0., full.width() - left, full.height()),
++			QPointF());
+ 	}
+ }
+ 
+@@ -720,20 +724,20 @@ void Motion::paintEvent(QPaintEvent *e) {
+ 	}
+ 	p.scale(1. / ratio, 1. / ratio);
+ 	enumerate({
+-		.page = [&](bool over, QRect to, QPoint from) {
++		.page = [&](bool over, QRectF to, QPointF from) {
+ 			const auto &image = over ? _over : _under;
+-			p.drawImage(to.topLeft(), image, QRect(from, to.size()));
++			p.drawImage(to.topLeft(), image, QRectF(from, to.size()));
+ 		},
+-		.dim = [&](QRect to, QColor color) {
++		.dim = [&](QRectF to, QColor color) {
+ 			p.fillRect(to, color);
+ 		},
+-		.shadow = [&](QRect to, float64 opacity) {
++		.shadow = [&](QRectF to, float64 opacity) {
+ 			p.save();
+ 			p.scale(ratio, ratio);
+ 			p.setOpacity(opacity);
+ 			st::slideShadow.fill(
+ 				p,
+-				QRect(to.topLeft() / ratio, to.size() / ratio));
++				QRectF(to.topLeft() / ratio, to.size() / ratio).toRect());
+ 			p.restore();
+ 		},
+ 	});
+diff --git a/Telegram/SourceFiles/tele/mobile/touch_input.cpp b/Telegram/SourceFiles/tele/mobile/touch_input.cpp
+index 0ca03c12f53f3861ca239a0253adfb012a6a8283..c6799496487b03353271ef482808b92f08017555 100644
+--- a/Telegram/SourceFiles/tele/mobile/touch_input.cpp
++++ b/Telegram/SourceFiles/tele/mobile/touch_input.cpp
+@@ -202,7 +202,12 @@ template <typename Scroll>
+ 	}
+ 	const auto from = std::min(scroll->scrollTop(), 3 * scroll->height());
+ 	animation.start(crl::guard(scroll, [=, &animation] {
+-		scroll->scrollToY(qRound(animation.value(0.)));
++		const auto value = animation.value(0.);
++		const auto whole = qRound(value);
++		scroll->scrollToY(whole);
++		if constexpr (std::is_same_v<Scroll, Ui::ElasticScroll>) {
++			scroll->showRemainder(value - whole);
++		}
+ 	}), from, 0., kToTopDuration, anim::easeOutQuint);
+ 	return true;
+ }
+diff --git a/Telegram/SourceFiles/tgw/tgw_scroll.cpp b/Telegram/SourceFiles/tgw/tgw_scroll.cpp
+index 675f73d92b6dde0dcb9bc67401d55cd826989196..10bc0ec865be6dc6b3d4fa6e18bb486d6a275ac7 100644
+--- a/Telegram/SourceFiles/tgw/tgw_scroll.cpp
++++ b/Telegram/SourceFiles/tgw/tgw_scroll.cpp
+@@ -33,6 +33,9 @@ void ScrollFlight::start(
+ 	_consumed = std::move(consumed);
+ 	_inputs = std::move(inputs);
+ 	_end = std::move(end);
++	_showRest = nullptr;
++	_rest = 0.;
++	_shownRest = 0.;
+ 	_progress = 0.;
+ 	_anchorProgress = 0.;
+ 	_from = from;
+@@ -49,6 +52,12 @@ void ScrollFlight::start(
+ 	_pending = false;
+ }
+ 
++void ScrollFlight::carryRest(float64 rest, Fn<void(float64)> show) {
++	_rest = rest;
++	_shownRest = rest;
++	_showRest = std::move(show);
++}
++
+ void ScrollFlight::animate(
+ 		not_null<Ui::Animations::Simple*> animation,
+ 		Fn<void()> callback,
+@@ -75,14 +84,14 @@ void ScrollFlight::frame(
+ 	const auto count = _consumed ? _consumed() : _seen;
+ 	if (_state == State::Inactive) {
+ 		if (count == _seen) {
+-			_placed = int(base::SafeRound(value));
+ 			_progress = finished ? 1. : Progress(value, _from, _to);
+-			apply(reference + _placed);
++			put(reference, 0, value + _rest * (1. - _progress), apply);
+ 			return;
+ 		}
+ 		_state = State::Riding;
+ 		_anchor = _placed;
+ 		_anchorProgress = _progress;
++		_rest = _shownRest;
+ 	}
+ 	if (count != _seen) {
+ 		const auto carried = (scrollTop - reference) - _placed;
+@@ -108,10 +117,14 @@ void ScrollFlight::frame(
+ 		if (_desired == _placed) {
+ 			_state = State::Completed;
+ 			_animation->stop();
++			if (_showRest) {
++				_showRest(0.);
++			}
+ 			return;
+ 		}
+ 		_anchor = _placed;
+ 		_anchorProgress = _progress;
++		_rest = _shownRest;
+ 		_target = _desired;
+ 		_travel = _desired - _placed;
+ 	}
+@@ -127,20 +140,19 @@ void ScrollFlight::frame(
+ 		} else if (!finished && (need >= 0) && (need <= 2. * remaining)) {
+ 			_anchor = _placed;
+ 			_anchorProgress = _progress;
++			_rest = _shownRest;
+ 			_target = _desired;
+ 		} else if (finished || (need < 0)) {
+ 			const auto start = (need < 0) ? _placed : _target;
+ 			if (continueFrom(start)) {
+-				_placed = start;
+-				apply(reference + start);
++				put(reference, start, _rest, apply);
+ 			}
+ 			return;
+ 		}
+ 	}
+-	_placed = place(progress);
+ 	_progress = progress;
+ 	const auto generation = _generation;
+-	apply(reference + _placed);
++	put(reference, _anchor, passed(progress), apply);
+ 	if (!finished || (_generation != generation)) {
+ 		return;
+ 	}
+@@ -165,6 +177,7 @@ bool ScrollFlight::continueFrom(int start) {
+ 	}
+ 	_anchor = start;
+ 	_anchorProgress = 0.;
++	_rest = (start == _placed) ? _shownRest : 0.;
+ 	_target = _desired;
+ 	_travel = _desired - start;
+ 	_progress = 0.;
+@@ -179,14 +192,30 @@ bool ScrollFlight::continueFrom(int start) {
+ 	return true;
+ }
+ 
+-int ScrollFlight::place(float64 progress) const {
++float64 ScrollFlight::passed(float64 progress) const {
+ 	const auto fraction = (_anchorProgress >= 1.)
+ 		? 1.
+ 		: std::clamp(
+ 			(progress - _anchorProgress) / (1. - _anchorProgress),
+ 			0.,
+ 			1.);
+-	return _anchor + int(base::SafeRound((_target - _anchor) * fraction));
++	return _rest + (_target - _anchor - _rest) * fraction;
++}
++
++void ScrollFlight::put(
++		int reference,
++		int base,
++		float64 offset,
++		const Fn<void(int)> &apply) {
++	const auto whole = int(base::SafeRound(offset));
++	const auto rest = _showRest ? (offset - whole) : 0.;
++	const auto generation = _generation;
++	_placed = base + whole;
++	_shownRest = rest;
++	apply(reference + _placed);
++	if (_showRest && _generation == generation) {
++		_showRest(rest);
++	}
+ }
+ 
+ } // namespace Tgw
+diff --git a/Telegram/SourceFiles/tgw/tgw_scroll.h b/Telegram/SourceFiles/tgw/tgw_scroll.h
+index 036a70a4363f79f0b90cf5e09927fdbe6a2b597a..b51efbba106223366c26619fd043d5fe5e9975e8 100644
+--- a/Telegram/SourceFiles/tgw/tgw_scroll.h
++++ b/Telegram/SourceFiles/tgw/tgw_scroll.h
+@@ -190,6 +190,7 @@ public:
+ 		uint32 count,
+ 		Fn<uint32()> inputs,
+ 		Fn<std::optional<int>()> end);
++	void carryRest(float64 rest, Fn<void(float64)> show);
+ 	void animate(
+ 		not_null<Ui::Animations::Simple*> animation,
+ 		Fn<void()> callback,
+@@ -215,17 +216,25 @@ private:
+ 
+ 	[[nodiscard]] bool takenOver() const;
+ 	[[nodiscard]] bool continueFrom(int start);
+-	[[nodiscard]] int place(float64 progress) const;
++	[[nodiscard]] float64 passed(float64 progress) const;
++	void put(
++		int reference,
++		int base,
++		float64 offset,
++		const Fn<void(int)> &apply);
+ 
+ 	Fn<uint32()> _consumed;
+ 	Fn<uint32()> _inputs;
+ 	Fn<std::optional<int>()> _end;
+ 	Fn<void()> _callback;
++	Fn<void(float64)> _showRest;
+ 	Ui::Animations::Simple *_animation = nullptr;
+ 	float64 _animationFrom = 0.;
+ 	float64 _animationTo = 0.;
+ 	float64 _progress = 0.;
+ 	float64 _anchorProgress = 0.;
++	float64 _rest = 0.;
++	float64 _shownRest = 0.;
+ 	int _from = 0;
+ 	int _to = 0;
+ 	int _placed = 0;
+diff --git a/Telegram/SourceFiles/ui/controls/swipe_handler.cpp b/Telegram/SourceFiles/ui/controls/swipe_handler.cpp
+index 6d5dfc84dd73d43472792e336caeda2e6fb4858c..81fd0edfb2f2f02aefe8abce3f878adf839e8f79 100644
+--- a/Telegram/SourceFiles/ui/controls/swipe_handler.cpp
++++ b/Telegram/SourceFiles/ui/controls/swipe_handler.cpp
+@@ -169,13 +169,15 @@ void SetupSwipeHandler(SwipeHandlerArgs &&args) {
+ 		const auto band = state->finishByTopData.rubberBand
+ 			? -ReplyBand(ratio * state->threshold, state->threshold)
+ 			: 0.;
+-		const auto translation = state->finishByTopData.rubberBand
+-			? int(base::SafeRound(band))
+-			: (int(base::SafeRound(thresholdShift))
+-				+ int(base::SafeRound(damped)));
+ 		const auto exactTranslation = state->finishByTopData.rubberBand
+ 			? band
+ 			: (thresholdShift + DampedOverswipe(overswipeShift));
++		const auto pixels = style::DevicePixelRatio();
++		const auto translation = Ui::PhoneMode()
++			? (base::SafeRound(exactTranslation * pixels) / pixels)
++			: state->finishByTopData.rubberBand
++			? base::SafeRound(band)
++			: (base::SafeRound(thresholdShift) + base::SafeRound(damped));
+ 		state->data.msgBareId = state->finishByTopData.msgBareId;
+ 		state->data.translation = translation
+ 			* state->directionInt;
+diff --git a/Telegram/SourceFiles/ui/controls/swipe_handler_data.h b/Telegram/SourceFiles/ui/controls/swipe_handler_data.h
+index 55706fa2a7c19046a625d5a3d6384d182620691d..ae0a9968e93d38e4e5ea0adf2abbf179b8424a67 100644
+--- a/Telegram/SourceFiles/ui/controls/swipe_handler_data.h
++++ b/Telegram/SourceFiles/ui/controls/swipe_handler_data.h
+@@ -20,9 +20,9 @@ struct SwipeContextData final {
+ 		return !empty();
+ 	}
+ 
+-	[[nodiscard]] int visualTranslationFor(int64 bareId) const {
++	[[nodiscard]] float64 visualTranslationFor(int64 bareId) const {
+ 		if (!translation || (msgBareId != bareId)) {
+-			return 0;
++			return 0.;
+ 		}
+ 		return inverted ? translation : -translation;
+ 	}
+@@ -31,7 +31,7 @@ struct SwipeContextData final {
+ 	float64 reachRatio = 0.;
+ 	float64 exactTranslation = 0.;
+ 	int64 msgBareId = 0;
+-	int translation = 0;
++	float64 translation = 0.;
+ 	int cursorTop = 0;
+ 	bool inverted = false;
+ };
+diff --git a/Telegram/SourceFiles/ui/effects/message_sending_animation_controller.cpp b/Telegram/SourceFiles/ui/effects/message_sending_animation_controller.cpp
+index 4ce1fb497404d26d663668fed54da45c1b5edca9..486a6f7d4032166e8c03dfe08b94b5e52b720f93 100644
+--- a/Telegram/SourceFiles/ui/effects/message_sending_animation_controller.cpp
++++ b/Telegram/SourceFiles/ui/effects/message_sending_animation_controller.cpp
+@@ -442,6 +442,7 @@ void Content::createBubble() {
+ 		.currentGlobalTopLeft = [=] { return globalTopLeft(true); },
+ 		.view = std::move(target.view),
+ 		.paintContext = std::move(target.paintContext),
++		.remainder = std::move(target.remainder),
+ 	};
+ }
+ 
+diff --git a/Telegram/SourceFiles/ui/effects/message_sending_animation_controller.h b/Telegram/SourceFiles/ui/effects/message_sending_animation_controller.h
+index 897e97f89b390c1c450265acde4342c236cbaa7b..36f107242ab66222b585db3c346715ef1773241a 100644
+--- a/Telegram/SourceFiles/ui/effects/message_sending_animation_controller.h
++++ b/Telegram/SourceFiles/ui/effects/message_sending_animation_controller.h
+@@ -25,7 +25,7 @@ struct ChatPaintContext;
+ 
+ struct MessageSendingReveal {
+ 	crl::time duration = 0;
+-	Fn<int(int height, int lift, float64 progress)> height;
++	Fn<float64(int height, int lift, float64 progress)> height;
+ };
+ 
+ class MessageSendingAnimationController final {
+@@ -39,6 +39,7 @@ public:
+ 		rpl::producer<> revealChanges;
+ 		Fn<HistoryView::Element*()> view;
+ 		Fn<Ui::ChatPaintContext()> paintContext;
++		Fn<float64()> remainder;
+ 	};
+ 	struct SendingInfoTo {
+ 		rpl::producer<std::optional<QPoint>> globalEndTopLeft;
+@@ -46,6 +47,7 @@ public:
+ 		Fn<std::optional<QPoint>()> currentGlobalTopLeft;
+ 		Fn<HistoryView::Element*()> view;
+ 		Fn<Ui::ChatPaintContext()> paintContext;
++		Fn<float64()> remainder;
+ 	};
+ 
+ 	void appendSending(MessageSendingAnimationFrom from);
+diff --git a/Telegram/SourceFiles/ui/effects/message_sending_history.cpp b/Telegram/SourceFiles/ui/effects/message_sending_history.cpp
+index 64cc351aeb1f3260af775ec6afc19d751c17e742..e22898b411c3efd411866d8e67bd58df272712a0 100644
+--- a/Telegram/SourceFiles/ui/effects/message_sending_history.cpp
++++ b/Telegram/SourceFiles/ui/effects/message_sending_history.cpp
+@@ -15,12 +15,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ namespace Ui {
+ namespace {
+ 
+-[[nodiscard]] int RevealHeightAt(
++[[nodiscard]] float64 ExactRevealHeightAt(
+ 		const ItemRevealAnimation &reveal,
+ 		float64 progress) {
+ 	return reveal.compute
+ 		? reveal.compute(reveal.height, reveal.lift, progress)
+-		: anim::interpolate(reveal.height, 0, progress);
++		: anim::interpolateToF(reveal.height, 0, progress);
++}
++
++[[nodiscard]] int RevealHeightAt(
++		const ItemRevealAnimation &reveal,
++		float64 progress) {
++	return int(base::SafeRound(ExactRevealHeightAt(reveal, progress)));
+ }
+ 
+ } // namespace
+@@ -29,6 +35,10 @@ int ItemRevealAnimation::current() const {
+ 	return RevealHeightAt(*this, animation.value(1.));
+ }
+ 
++float64 ItemRevealAnimation::exact() const {
++	return ExactRevealHeightAt(*this, animation.value(1.));
++}
++
+ int ItemRevealLift::revealHeight() const {
+ 	return -lift;
+ }
+@@ -45,7 +55,7 @@ bool TooWideForTextSending(
+ int StartItemReveal(
+ 		ItemRevealAnimation &reveal,
+ 		int height,
+-		Fn<int(int height, int lift, float64 progress)> compute,
++		Fn<float64(int height, int lift, float64 progress)> compute,
+ 		ItemRevealLift *pending,
+ 		const HistoryItem *item) {
+ 	reveal.compute = std::move(compute);
+diff --git a/Telegram/SourceFiles/ui/effects/message_sending_history.h b/Telegram/SourceFiles/ui/effects/message_sending_history.h
+index fb5e1b8b0e1bc27333cd143dd42fef98c0a33ae1..5c482e057c7f72cc1b63dfc76ceee6ed05ae9334 100644
+--- a/Telegram/SourceFiles/ui/effects/message_sending_history.h
++++ b/Telegram/SourceFiles/ui/effects/message_sending_history.h
+@@ -19,11 +19,12 @@ namespace Ui {
+ 
+ struct ItemRevealAnimation {
+ 	Animations::Simple animation;
+-	Fn<int(int height, int lift, float64 progress)> compute;
++	Fn<float64(int height, int lift, float64 progress)> compute;
+ 	int height = 0;
+ 	int lift = 0;
+ 
+ 	[[nodiscard]] int current() const;
++	[[nodiscard]] float64 exact() const;
+ };
+ 
+ struct ItemRevealLift {
+@@ -41,7 +42,7 @@ struct ItemRevealLift {
+ [[nodiscard]] int StartItemReveal(
+ 	ItemRevealAnimation &reveal,
+ 	int height,
+-	Fn<int(int height, int lift, float64 progress)> compute,
++	Fn<float64(int height, int lift, float64 progress)> compute,
+ 	ItemRevealLift *pending = nullptr,
+ 	const HistoryItem *item = nullptr);
+ [[nodiscard]] bool LiftItemReveal(
+diff --git a/Telegram/SourceFiles/ui/effects/message_sending_text_flight.cpp b/Telegram/SourceFiles/ui/effects/message_sending_text_flight.cpp
+index 638997c5573974ac791f163ec51f0781ff89be32..104ce05295fba8ac8cc1d3a5eab36d44ee202082 100644
+--- a/Telegram/SourceFiles/ui/effects/message_sending_text_flight.cpp
++++ b/Telegram/SourceFiles/ui/effects/message_sending_text_flight.cpp
+@@ -152,14 +152,14 @@ void ApplyTopFade(QImage &image, not_null<InputField*> field) {
+ 	return Premium::CubicBezier(0.25, 0.1, 0.25, 1., progress);
+ }
+ 
+-[[nodiscard]] int RevealHeight(
++[[nodiscard]] float64 RevealHeight(
+ 		int height,
+ 		int lift,
+ 		int lead,
+ 		float64 progress) {
+ 	const auto rise = RiseProgress(progress);
+ 	if (lift <= 0) {
+-		return anim::interpolate(height, 0, rise);
++		return anim::interpolateToF(height, 0, rise);
+ 	}
+ 	// WHY: the morph box's top closes its lead over the bubble on the fade,
+ 	// not on the rise, so that part of the lifted reveal follows the fade
+@@ -167,8 +167,8 @@ void ApplyTopFade(QImage &image, not_null<InputField*> field) {
+ 	const auto start = height - lift;
+ 	const auto follow = std::clamp(lead, 0, std::max(start, 0));
+ 	const auto fade = std::min(progress * kDuration / kFadeDuration, 1.);
+-	return anim::interpolate(start - follow, 0, rise)
+-		+ anim::interpolate(follow, 0, fade);
++	return anim::interpolateToF(start - follow, 0, rise)
++		+ anim::interpolateToF(follow, 0, fade);
+ }
+ 
+ [[nodiscard]] QImage TransparentImage(QSize size) {
+@@ -741,10 +741,27 @@ void MessageSendingTextFlight::refresh() {
+ 	const auto slide = std::min(elapsed / kSlideDuration, 1.);
+ 	const auto x = 1. - anim::easeOutQuint(1., slide);
+ 	const auto y = 1. - RiseProgress(_progress);
+-	_position = target + QPoint(
+-		int(base::SafeRound(_residual->x() * x)),
+-		int(base::SafeRound(_residual->y() * y)));
+-	setGeometry(QRect(_position + _bounds.topLeft(), _bounds.size()));
++	const auto left = _residual->x() * x;
++	const auto top = _residual->y() * y;
++	if (_toInfo.remainder) {
++		const auto ratio = style::DevicePixelRatio();
++		const auto pixels = QPointF(
++			base::SafeRound(left * ratio),
++			base::SafeRound((top - _toInfo.remainder()) * ratio));
++		const auto whole = QPoint(
++			int(std::floor(pixels.x() / ratio)),
++			int(std::floor(pixels.y() / ratio)));
++		_position = target + whole;
++		_shift = pixels / ratio - QPointF(whole);
++	} else {
++		_position = target + QPoint(
++			int(base::SafeRound(left)),
++			int(base::SafeRound(top)));
++	}
++	const auto more = QSize(_shift.x() ? 1 : 0, _shift.y() ? 1 : 0);
++	setGeometry(QRect(
++		_position + _bounds.topLeft(),
++		_bounds.size() + more));
+ 	update();
+ 	if (_progress == 1. && target == *_target) {
+ 		finish();
+@@ -803,7 +820,7 @@ ChatPaintContext MessageSendingTextFlight::prepareContext(
+ 
+ void MessageSendingTextFlight::paintEvent(QPaintEvent *e) {
+ 	auto p = QPainter(this);
+-	p.translate(-_bounds.topLeft());
++	p.translate(_shift - QPointF(_bounds.topLeft()));
+ 
+ 	const auto elapsed = _progress * kDuration;
+ 	const auto mix = std::min(elapsed / kFadeDuration, 1.);
+diff --git a/Telegram/SourceFiles/ui/effects/message_sending_text_flight.h b/Telegram/SourceFiles/ui/effects/message_sending_text_flight.h
+index d7026021034363adcec6e7f44d6b79854d95e927..df502c34e0632d58e3a3a9221bb5a3e65c46b76a 100644
+--- a/Telegram/SourceFiles/ui/effects/message_sending_text_flight.h
++++ b/Telegram/SourceFiles/ui/effects/message_sending_text_flight.h
+@@ -92,6 +92,7 @@ private:
+ 	std::optional<Morph> _morph;
+ 	const QPoint _start;
+ 	QPoint _position;
++	QPointF _shift;
+ 	std::optional<QPoint> _target;
+ 	std::optional<QPoint> _residual;
+ 	int _bandTop = 0;
