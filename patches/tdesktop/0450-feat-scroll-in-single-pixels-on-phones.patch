@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Tue, 29 Dec 2026 15:57:17 +0300
+Subject: [PATCH] feat: scroll in single pixels on phones
+
+---
+ .../SourceFiles/dialogs/dialogs_widget.cpp    |   1 +
+ .../history/view/history_view_list_widget.cpp | 114 ++++++++++++++----
+ .../history/view/history_view_list_widget.h   |  14 +++
+ .../SourceFiles/tele/mobile/touch_scroll.cpp  |  10 ++
+ 4 files changed, 113 insertions(+), 26 deletions(-)
+
+diff --git a/Telegram/SourceFiles/dialogs/dialogs_widget.cpp b/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
+index cf895b12c6961f44a9f66391da1be62b0c74e7af..f6fdf7f29d2936980d480b272ce022fc92b4087e 100644
+--- a/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
++++ b/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
+@@ -2790,6 +2790,7 @@ void Widget::switchToChatsFilter(FilterId id) {
+ }
+ 
+ QPixmap Widget::grabForChatsFilterSlide() {
++	_scroll->showRemainder(0.);
+ 	const auto hidden = _scrollToTop->isHidden();
+ 	if (!hidden) {
+ 		_scrollToTop->hide();
+diff --git a/Telegram/SourceFiles/history/view/history_view_list_widget.cpp b/Telegram/SourceFiles/history/view/history_view_list_widget.cpp
+index 60b3f882469e1329fc3296e5a09502578a0361b0..881b4209fe4e74c222ce7eccf71fd61f513f63fc 100644
+--- a/Telegram/SourceFiles/history/view/history_view_list_widget.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_list_widget.cpp
+@@ -544,14 +544,7 @@ void ListWidget::enumerateForumThreadBars(Method method) {
+ 		return;
+ 	}
+ 
+-	const auto skip = (_scrollDateOpacity.animating() || _scrollDateShown)
+-		? int(base::SafeRound(
+-			(_scrollDateOpacity.value(_scrollDateShown ? 1. : 0.)
+-				* (st::msgServicePadding.bottom()
+-					+ st::msgServiceFont->height
+-					+ st::msgServicePadding.top()
+-					+ st::msgServiceMargin.top()))))
+-		: 0;
++	const auto skip = forumThreadBarsSkip();
+ 
+ 	// Find and remember the bottom of an single-day messages pack
+ 	// -1 means we didn't find a same-day with previous message yet.
+@@ -3102,7 +3095,8 @@ Api::ReadMetricTag ListWidget::elementReadMetricTag(
+ 
+ void ListWidget::saveState(not_null<ListMemento*> memento) {
+ 	memento->setAroundPosition(_aroundPosition);
+-	const auto state = countScrollState();
++	auto state = countScrollState();
++	state.remainder = _scrollLayer ? _scrollLayer->remainder() : 0.;
+ 	memento->setIdsLimit(state.item ? _idsLimit : 0);
+ 	memento->setScrollTopState(state);
+ }
+@@ -3115,6 +3109,9 @@ void ListWidget::restoreState(not_null<ListMemento*> memento) {
+ 		_idsLimit = limit;
+ 	}
+ 	_scrollTopState = memento->scrollTopState();
++	if (_scrollLayer) {
++		_scrollLayer->restoreRemainder(_scrollTopState.remainder);
++	}
+ 	refreshViewer();
+ }
+ 
+@@ -3735,6 +3732,17 @@ std::optional<int> ListWidget::prepareAhead(int y, bool down) {
+ 		: ((top < y) ? std::make_optional(top) : std::nullopt);
+ }
+ 
++int ListWidget::forumThreadBarsSkip() const {
++	return (_scrollDateOpacity.animating() || _scrollDateShown)
++		? int(base::SafeRound(
++			(_scrollDateOpacity.value(_scrollDateShown ? 1. : 0.)
++				* (st::msgServicePadding.bottom()
++					+ st::msgServiceFont->height
++					+ st::msgServicePadding.top()
++					+ st::msgServiceMargin.top()))))
++		: 0;
++}
++
+ std::vector<Ui::ScrollLayerFloating> ListWidget::floatingParts() {
+ 	auto result = std::vector<Ui::ScrollLayerFloating>();
+ 	if (_items.empty()) {
+@@ -3745,12 +3753,14 @@ std::vector<Ui::ScrollLayerFloating> ListWidget::floatingParts() {
+ 			not_null<Element*> view,
+ 			QRect rect,
+ 			int state,
+-			bool moves) {
++			bool moves,
++			bool stuck) {
+ 		result.push_back({
+ 			.key = (uint64(reinterpret_cast<uintptr_t>(view.get())) << 2) | kind,
+ 			.rect = rect,
+ 			.state = state,
+ 			.moves = moves,
++			.stuck = stuck,
+ 		});
+ 	};
+ 	if (_context != Context::ShortcutMessages) {
+@@ -3760,7 +3770,7 @@ std::vector<Ui::ScrollLayerFloating> ListWidget::floatingParts() {
+ 				userpicTop,
+ 				st::msgPhotoSize,
+ 				st::msgPhotoSize,
+-			}, 0, !userpicInPlace(view, userpicTop));
++			}, 0, !userpicInPlace(view, userpicTop), userpicStuck(userpicTop));
+ 			return true;
+ 		});
+ 	}
+@@ -3770,26 +3780,34 @@ std::vector<Ui::ScrollLayerFloating> ListWidget::floatingParts() {
+ 	if (!HidesDates(_context)) {
+ 		const auto shown = _scrollDateShown || _scrollDateOpacity.animating();
+ 		enumerateDates([&](not_null<Element*> view, int itemtop, int dateTop) {
+-			const auto inPlace = view->displayDate()
+-				&& (dateTop == itemtop + st::msgServiceMargin.top());
++			const auto inPlace = dateFloatsInPlace(view, itemtop, dateTop);
+ 			if (view->displayDate() || shown) {
+ 				const auto near = view->displayDate()
+ 					&& (dateTop < itemtop + st::msgServiceMargin.top() + barHeight);
+-				add(2, view, { 0, dateTop, width(), barHeight }, near, !inPlace);
++				add(
++					2,
++					view,
++					{ 0, dateTop, width(), barHeight },
++					near,
++					!inPlace,
++					dateStuck(dateTop));
+ 			}
+ 			return true;
+ 		});
+ 	}
+ 	enumerateForumThreadBars([&](not_null<Element*> view, int itemtop, int barTop) {
+-		const auto inPlace = view->displayForumThreadBar()
+-			&& (barTop == itemtop
+-				+ view->displayedDateHeight()
+-				+ st::msgServiceMargin.top());
++		const auto inPlace = threadBarInPlace(view, itemtop, barTop);
+ 		const auto near = view->displayForumThreadBar()
+ 			&& (barTop < itemtop
+ 				+ view->displayedDateHeight()
+ 				+ 2 * st::msgServiceMargin.top());
+-		add(3, view, { 0, barTop, width(), barHeight }, near, !inPlace);
++		add(
++			3,
++			view,
++			{ 0, barTop, width(), barHeight },
++			near,
++			!inPlace,
++			threadBarStuck(barTop));
+ 		return true;
+ 	});
+ 	const auto covered = [&](const Ui::ScrollLayerFloating &entry) {
+@@ -3814,7 +3832,55 @@ bool ListWidget::userpicInPlace(
+ 		not_null<const Element*> view,
+ 		int userpicTop) const {
+ 	return (userpicTop + st::msgPhotoSize)
+-		== (itemTop(view) + view->height() - view->marginBottom());
++		== (itemTop(view) + view->height() - view->marginBottom())
++		&& (scrolledPixels() >= 0 || !userpicStuck(userpicTop));
++}
++
++int ListWidget::scrolledPixels() const {
++	const auto pixels = (_scrollLayer && _scrollLayer->active())
++		? _scrollLayer->remainderPixels()
++		: 0;
++	const auto pastEdge = (pixels > 0)
++		? (y() > 0)
++		: (y() + height() < parentWidget()->height());
++	return pastEdge ? 0 : pixels;
++}
++
++bool ListWidget::userpicStuck(int userpicTop) const {
++	return (userpicTop
++		+ st::msgPhotoSize
++		+ st::historyPaddingBottom
++		+ st::msgMargin.bottom()) == _visibleBottom;
++}
++
++bool ListWidget::dateStuck(int dateTop) const {
++	return (dateTop == _visibleTop + st::msgServiceMargin.top());
++}
++
++bool ListWidget::dateFloatsInPlace(
++		not_null<const Element*> view,
++		int itemtop,
++		int dateTop) const {
++	return view->displayDate()
++		&& (dateTop == itemtop + st::msgServiceMargin.top())
++		&& (scrolledPixels() <= 0 || !dateStuck(dateTop));
++}
++
++bool ListWidget::threadBarStuck(int barTop) const {
++	return (barTop == _visibleTop
++		+ forumThreadBarsSkip()
++		+ st::msgServiceMargin.top());
++}
++
++bool ListWidget::threadBarInPlace(
++		not_null<const Element*> view,
++		int itemtop,
++		int barTop) const {
++	return view->displayForumThreadBar()
++		&& (barTop == itemtop
++			+ view->displayedDateHeight()
++			+ st::msgServiceMargin.top())
++		&& (scrolledPixels() <= 0 || !threadBarStuck(barTop));
+ }
+ 
+ bool ListWidget::skipFloating(bool inPlace) const {
+@@ -4257,8 +4323,7 @@ void ListWidget::paintDates(
+ 
+ 		// paint the date if it intersects the painted rect
+ 		if (dateTop < clip.top() + clip.height()
+-			&& !skipFloating(displayDate
+-				&& (dateTop == itemtop + st::msgServiceMargin.top()))) {
++			&& !skipFloating(dateFloatsInPlace(view, itemtop, dateTop))) {
+ 			auto opacity = (dateInPlace/* || noFloatingDate*/) ? 1. : scrollDateOpacity;
+ 			if (opacity > 0.) {
+ 				p.setOpacity(opacity);
+@@ -4306,10 +4371,7 @@ void ListWidget::paintForumThreadBars(
+ 
+ 		// paint the bar if it intersects the painted rect
+ 		if (barTop < clip.top() + clip.height()
+-			&& !skipFloating(displayBar
+-				&& (barTop == itemtop
+-					+ view->displayedDateHeight()
+-					+ st::msgServiceMargin.top()))) {
++			&& !skipFloating(threadBarInPlace(view, itemtop, barTop))) {
+ 			const auto barY = barTop - st::msgServiceMargin.top();
+ 			const auto width = view->width();
+ 			if (const auto bar = view->Get<ForumThreadBar>()) {
+diff --git a/Telegram/SourceFiles/history/view/history_view_list_widget.h b/Telegram/SourceFiles/history/view/history_view_list_widget.h
+index 58de1bc22b21c5f129448e59a45a44bc48d5bc55..6fac40840085b4bd2abd8252b600c82f57e82e26 100644
+--- a/Telegram/SourceFiles/history/view/history_view_list_widget.h
++++ b/Telegram/SourceFiles/history/view/history_view_list_widget.h
+@@ -331,6 +331,7 @@ public:
+ 	struct ScrollTopState {
+ 		Data::MessagePosition item;
+ 		int shift = 0;
++		float64 remainder = 0.;
+ 	};
+ 
+ 	explicit ListMemento(
+@@ -687,6 +688,19 @@ protected:
+ 	bool eventHook(QEvent *e) override; // calls touchEvent when necessary
+ 	void touchEvent(QTouchEvent *e);
+ 	void paintEvent(QPaintEvent *e) override;
++	[[nodiscard]] int forumThreadBarsSkip() const;
++	[[nodiscard]] int scrolledPixels() const;
++	[[nodiscard]] bool userpicStuck(int userpicTop) const;
++	[[nodiscard]] bool dateStuck(int dateTop) const;
++	[[nodiscard]] bool dateFloatsInPlace(
++		not_null<const Element*> view,
++		int itemtop,
++		int dateTop) const;
++	[[nodiscard]] bool threadBarStuck(int barTop) const;
++	[[nodiscard]] bool threadBarInPlace(
++		not_null<const Element*> view,
++		int itemtop,
++		int barTop) const;
+ 	[[nodiscard]] bool userpicInPlace(
+ 		not_null<const Element*> view,
+ 		int userpicTop) const;
+diff --git a/Telegram/SourceFiles/tele/mobile/touch_scroll.cpp b/Telegram/SourceFiles/tele/mobile/touch_scroll.cpp
+index dcbb3422ea2ac3a73faa2326ff12da868cdcfa50..4d734be88c3ee0ce16fb29daf9ecb8c43e789685 100644
+--- a/Telegram/SourceFiles/tele/mobile/touch_scroll.cpp
++++ b/Telegram/SourceFiles/tele/mobile/touch_scroll.cpp
+@@ -20,6 +20,16 @@ TouchScroll::TouchScroll(Args &&args)
+ 	.motion = [=](Qt::Orientation axis, Ui::TouchMotion motion) {
+ 		this->motion(axis, motion);
+ 	},
++	.remainder = [=](Qt::Orientation axis) {
++		const auto scroll = (axis == Qt::Vertical) ? _args.scroll() : nullptr;
++		return scroll ? scroll->remainder() : 0.;
++	},
++	.showRemainder = [=](Qt::Orientation axis, float64 remainder) {
++		const auto scroll = (axis == Qt::Vertical) ? _args.scroll() : nullptr;
++		if (scroll) {
++			scroll->showRemainder(remainder);
++		}
++	},
+ }) {
+ }
+ 
