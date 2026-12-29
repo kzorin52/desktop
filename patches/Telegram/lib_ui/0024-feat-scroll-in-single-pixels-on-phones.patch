@@ -1,0 +1,443 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CERT <kzorin52@gmail.com>
+Date: Tue, 29 Dec 2026 15:57:16 +0300
+Subject: [PATCH] feat: scroll in single pixels on phones
+
+---
+ ui/ui_touch_scroller.cpp      | 32 +++++++++++++--
+ ui/ui_touch_scroller.h        |  4 ++
+ ui/widgets/elastic_scroll.cpp | 35 +++++++++++++++++
+ ui/widgets/elastic_scroll.h   | 12 ++++--
+ ui/widgets/scroll_layer.cpp   | 73 ++++++++++++++++++++++++++++++-----
+ ui/widgets/scroll_layer.h     |  9 +++++
+ 6 files changed, 148 insertions(+), 17 deletions(-)
+
+diff --git a/ui/ui_touch_scroller.cpp b/ui/ui_touch_scroller.cpp
+index 7d6797b589a443849e2a4078c70407e488c29880..9328f9d72fc94751d6c5b3d8b8fae4841cfdbae7 100644
+--- a/ui/ui_touch_scroller.cpp
++++ b/ui/ui_touch_scroller.cpp
+@@ -130,7 +130,8 @@ void TouchScroller::drag() {
+ 	_limits = range();
+ 	_lastFrame = 0.;
+ 	runClock(true);
+-	_kinetics.drag(_axis, _applied, _limits);
++	const auto remainder = _host.remainder ? _host.remainder(_axis) : 0.;
++	_kinetics.drag(_axis, _applied + remainder, _limits);
+ 	report(TouchMotion::Drag);
+ }
+ 
+@@ -210,6 +211,17 @@ void TouchScroller::stop() {
+ 
+ void TouchScroller::finish() {
+ 	stopFrames();
++	const auto limits = range();
++	if (_host.remainder
++		&& _applied == _host.position(_axis)
++		&& _applied >= limits.restFrom
++		&& _applied <= limits.restTill) {
++		const auto shown = _applied + _host.remainder(_axis);
++		applyRemainder(std::clamp(
++			shown,
++			limits.restFrom,
++			limits.restTill) - _applied);
++	}
+ 	report(TouchMotion::None);
+ }
+ 
+@@ -228,14 +240,25 @@ void TouchScroller::sync() {
+ }
+ 
+ void TouchScroller::apply() {
+-	const auto position = int(base::SafeRound(_kinetics.position()));
++	if (applyPosition(int(base::SafeRound(_kinetics.position())))) {
++		applyRemainder(_kinetics.position() - _applied);
++	}
++}
++
++void TouchScroller::applyRemainder(float64 remainder) {
++	if (_host.showRemainder) {
++		_host.showRemainder(_axis, remainder);
++	}
++}
++
++bool TouchScroller::applyPosition(int position) {
+ 	if (_applied == position) {
+-		return;
++		return true;
+ 	}
+ 	const auto weak = base::make_weak(this);
+ 	const auto scrolled = _host.scroll(_axis, position);
+ 	if (!weak) {
+-		return;
++		return false;
+ 	}
+ 	_applied = _host.position(_axis);
+ 	_limits = range();
+@@ -245,6 +268,7 @@ void TouchScroller::apply() {
+ 	if (!scrolled && _kinetics.moving()) {
+ 		_kinetics.stop();
+ 	}
++	return true;
+ }
+ 
+ void TouchScroller::report(TouchMotion motion) {
+diff --git a/ui/ui_touch_scroller.h b/ui/ui_touch_scroller.h
+index cfcb1fa7d51a3f01c6083880ed686b59ed5aaa51..c784dfcfb243616c209c80f046cf865796f41b9f 100644
+--- a/ui/ui_touch_scroller.h
++++ b/ui/ui_touch_scroller.h
+@@ -21,6 +21,8 @@ struct TouchScrollerHost {
+ 	Fn<int(Qt::Orientation)> position;
+ 	Fn<bool(Qt::Orientation, int)> scroll;
+ 	Fn<void(Qt::Orientation, TouchMotion)> motion;
++	Fn<float64(Qt::Orientation)> remainder;
++	Fn<void(Qt::Orientation, float64)> showRemainder;
+ };
+ 
+ class TouchScroller final : public base::has_weak_ptr {
+@@ -48,6 +50,8 @@ private:
+ 	void finish();
+ 	void sync();
+ 	void apply();
++	[[nodiscard]] bool applyPosition(int position);
++	void applyRemainder(float64 remainder);
+ 	void report(TouchMotion motion);
+ 	[[nodiscard]] std::optional<Qt::Orientation> chooseAxis() const;
+ 	[[nodiscard]] TouchRange range() const;
+diff --git a/ui/widgets/elastic_scroll.cpp b/ui/widgets/elastic_scroll.cpp
+index 641471a76097e1fae683e374779a55e834217b72..8dcdfa8b228d32173ac54d54e4128d71cf7760f0 100644
+--- a/ui/widgets/elastic_scroll.cpp
++++ b/ui/widgets/elastic_scroll.cpp
+@@ -1258,6 +1258,10 @@ void ElasticScroll::handleTouchEvent(QTouchEvent *e) {
+ 				.motion = [=](Qt::Orientation, TouchMotion motion) {
+ 					touchMotion(motion);
+ 				},
++				.remainder = [=](Qt::Orientation) { return remainder(); },
++				.showRemainder = [=](Qt::Orientation, float64 remainder) {
++					showRemainder(remainder);
++				},
+ 			}, [=](bool pressing) { _touchMaybePressing = pressing; });
+ 		}
+ 		_touchArea->handle(e);
+@@ -1500,6 +1504,32 @@ bool ElasticScroll::touchScrollTo(int position) {
+ 	return true;
+ }
+ 
++void ElasticScroll::setContentLayered(
++		bool layered,
++		Fn<void()> remainderChanged) {
++	_contentLayered = layered;
++	_remainderChanged = std::move(remainderChanged);
++	_remainder = 0.;
++}
++
++void ElasticScroll::showRemainder(float64 remainder) {
++	const auto position = touchPosition();
++	const auto max = std::max(
++		_state.fullSize - (_state.visibleTill - _state.visibleFrom),
++		0);
++	const auto before = (position < 0) || (!position && remainder < 0.);
++	const auto after = (position > max)
++		|| (position == max && remainder > 0.);
++	if ((before && _overscrollTypeFrom != OverscrollType::Real)
++		|| (after && _overscrollTypeTill != OverscrollType::Real)) {
++		remainder = 0.;
++	}
++	if (_remainder != remainder && _remainderChanged) {
++		_remainder = remainder;
++		_remainderChanged();
++	}
++}
++
+ void ElasticScroll::touchMotion(TouchMotion motion) {
+ 	if (_touchMotion == motion) {
+ 		return;
+@@ -1637,6 +1667,11 @@ void ElasticScroll::applyScrollTo(int position, bool synthMouseMove) {
+ 		_vertical ? (-position - _contentBottomInset) : _widget->y());
+ 	if (weak && _contentLayered) {
+ 		_widget->setAttribute(Qt::WA_UpdatesDisabled, false);
++		const auto max = _state.fullSize
++			- (_state.visibleTill - _state.visibleFrom);
++		if (position <= 0 || position >= max) {
++			showRemainder(0.);
++		}
+ 	}
+ 	if (weak) {
+ 		const auto now = _widget->geometry();
+diff --git a/ui/widgets/elastic_scroll.h b/ui/widgets/elastic_scroll.h
+index 69f3b89c9646278fd2d0e29b7596d2a35ea82abe..b1909840f103fa1458865a6f2a552c96404a2c2b 100644
+--- a/ui/widgets/elastic_scroll.h
++++ b/ui/widgets/elastic_scroll.h
+@@ -142,9 +142,9 @@ public:
+ 	[[nodiscard]] QWidget *widget() const;
+ 
+ 	void updateBars();
+-	void setContentLayered(bool layered) {
+-		_contentLayered = layered;
+-	}
++	void setContentLayered(
++		bool layered,
++		Fn<void()> remainderChanged = nullptr);
+ 
+ 	auto scrollTopValue() const {
+ 		return _vertical
+@@ -207,6 +207,10 @@ public:
+ 	[[nodiscard]] int touchPosition() const;
+ 	bool touchScrollTo(int position);
+ 	void touchMotion(TouchMotion motion);
++	void showRemainder(float64 remainder);
++	[[nodiscard]] float64 remainder() const {
++		return _remainder;
++	}
+ 
+ 	enum class OverscrollType : uchar {
+ 		None,
+@@ -406,6 +410,8 @@ private:
+ 	Fn<bool()> _overscrollAllowTill;
+ 	Fn<bool()> _bottomContentRequest;
+ 	std::optional<QColor> _overscrollBg;
++	Fn<void()> _remainderChanged;
++	float64 _remainder = 0.;
+ 	Ui::Animations::Simple _overscrollReturnAnimation;
+ 	rpl::variable<Position> _position;
+ 	rpl::variable<Movement> _movement;
+diff --git a/ui/widgets/scroll_layer.cpp b/ui/widgets/scroll_layer.cpp
+index 1a28e3e89217382e833baf1281895e5d37b4ae91..5c96da135e0d5392944472ad5236251805de9778 100644
+--- a/ui/widgets/scroll_layer.cpp
++++ b/ui/widgets/scroll_layer.cpp
+@@ -18,6 +18,8 @@
+ #include <QtGui/QPainter>
+ #include <QtGui/QtEvents>
+ 
++#include <cmath>
++
+ namespace Ui {
+ namespace {
+ 
+@@ -30,6 +32,7 @@ constexpr auto kScrollingTimeout = crl::time(100);
+ constexpr auto kPrepareStep = 64;
+ constexpr auto kAheadRows = 192;
+ constexpr auto kAheadStep = 96;
++constexpr auto kRemainderRows = 1;
+ constexpr auto kIdleDelay = crl::time(200);
+ constexpr auto kIdleRows = 128;
+ 
+@@ -66,12 +69,17 @@ ScrollLayer::ScrollLayer(ScrollLayerArgs &&args)
+ 		return base::EventFilterResult::Continue;
+ 	});
+ 	InvokeQueued(_args.content, crl::guard(&_context, [=] { refresh(); }));
++	_args.scroll->lifetime().add(crl::guard(&_context, [=] {
++		_scrollAlive = false;
++	}));
+ 	Layers.push_back(this);
+ }
+ 
+ ScrollLayer::~ScrollLayer() {
+ 	Layers.erase(ranges::remove(Layers, not_null(this)), end(Layers));
+-	_args.scroll->setContentLayered(false);
++	if (_scrollAlive) {
++		_args.scroll->setContentLayered(false);
++	}
+ 	delete _layer;
+ }
+ 
+@@ -144,7 +152,8 @@ void ScrollLayer::updateAllLater() {
+ 		return;
+ 	}
+ 	const auto top = -_args.content->y();
+-	for (auto y = 0; y < _size.height(); y += kIdleRows) {
++	const auto till = _size.height() + kRemainderRows;
++	for (auto y = -kRemainderRows; y < till; y += kIdleRows) {
+ 		_late.push_back({ 0, top + y, _size.width(), kIdleRows });
+ 	}
+ 	for (auto &sprite : _sprites) {
+@@ -191,7 +200,9 @@ void ScrollLayer::setActive(bool active) {
+ 		return;
+ 	}
+ 	_active = active;
+-	_args.scroll->setContentLayered(active);
++	_args.scroll->setContentLayered(active, active
++		? crl::guard(&_context, [=] { moved(); })
++		: Fn<void()>());
+ 	if (!active) {
+ 		delete _layer;
+ 		clear();
+@@ -208,6 +219,9 @@ void ScrollLayer::setActive(bool active) {
+ 	) | rpl::filter([](not_null<QEvent*> e) {
+ 		return (e->type() == QEvent::Hide);
+ 	}) | rpl::on_next([=] {
++		if (_scrollAlive) {
++			_args.scroll->showRemainder(0.);
++		}
+ 		clear();
+ 	}, _layer->lifetime());
+ 	base::install_event_filter(_layer, _args.content, [=](
+@@ -216,9 +230,7 @@ void ScrollLayer::setActive(bool active) {
+ 			const auto y = _args.content->y();
+ 			_movingDown = (y < _movedTo);
+ 			_movedTo = y;
+-			_movedAt = crl::now();
+-			_layer->update();
+-			updateWhenIdle();
++			moved();
+ 		}
+ 		return base::EventFilterResult::Continue;
+ 	});
+@@ -235,6 +247,12 @@ void ScrollLayer::setActive(bool active) {
+ 	_layer->show();
+ }
+ 
++void ScrollLayer::moved() {
++	_movedAt = crl::now();
++	_layer->update();
++	updateWhenIdle();
++}
++
+ void ScrollLayer::contentDirty(const QRegion &region) {
+ 	_valid -= region;
+ 	for (auto &sprite : _sprites) {
+@@ -285,6 +303,7 @@ void ScrollLayer::render() {
+ 			kContentTexture,
+ 			QSize(size.width(), ringHeight()) * ratio);
+ 	}
++	showRestoredRemainder();
+ 	if (_args.paintUnder) {
+ 		renderUnder();
+ 	}
+@@ -352,7 +371,9 @@ void ScrollLayer::renderContent() {
+ 	const auto started = crl::profile();
+ 	const auto content = _args.content;
+ 	const auto position = content->pos();
+-	const auto visible = QRect(-position, _size).intersected(content->rect());
++	const auto visible = QRect(-position, _size).marginsAdded(
++		{ 0, kRemainderRows, 0, kRemainderRows }
++	).intersected(content->rect());
+ 
+ 	if (_args.floating) {
+ 		renderFloating();
+@@ -438,13 +459,16 @@ void ScrollLayer::renderContent() {
+ 			.blend = false,
+ 		});
+ 	}
++	const auto shift = QPoint(0, -remainderPixels());
+ 	if (!visible.isEmpty()) {
+ 		const auto to = QRect(
+ 			visible.topLeft() + position,
+ 			visible.size());
+ 		quads.push_back({
+ 			.texture = kContentTexture,
+-			.to = QRectF(QPointF(to.topLeft() * _ratio), to.size() * _ratio),
++			.to = QRectF(
++				QPointF(to.topLeft() * _ratio + shift),
++				to.size() * _ratio),
+ 			.from = QRectF(
+ 				visible.x() * _ratio,
+ 				Wrap(visible.y() * _ratio, ringHeight() * _ratio),
+@@ -460,7 +484,10 @@ void ScrollLayer::renderContent() {
+ 			const auto size = to.size() * _ratio;
+ 			quads.push_back({
+ 				.texture = kSpriteTextures + i,
+-				.to = QRectF(QPointF(to.topLeft() * _ratio), size),
++				.to = QRectF(
++					QPointF(to.topLeft() * _ratio
++						+ (sprite.stuck ? QPoint() : shift)),
++					size),
+ 				.from = QRectF(QPointF(), size),
+ 			});
+ 		}
+@@ -469,7 +496,32 @@ void ScrollLayer::renderContent() {
+ }
+ 
+ int ScrollLayer::ringHeight() const {
+-	return _size.height() + (_args.paintsAhead ? kAheadRows : 0);
++	return _size.height()
++		+ (_args.paintsAhead ? kAheadRows : (2 * kRemainderRows));
++}
++
++void ScrollLayer::restoreRemainder(float64 remainder) {
++	_restoredRemainder = remainder;
++}
++
++void ScrollLayer::showRestoredRemainder() {
++	const auto y = _args.content->y();
++	const auto height = _args.content->height();
++	if (!_restoredRemainder || height <= _size.height()) {
++		return;
++	}
++	const auto remainder = base::take(_restoredRemainder);
++	if (y < 0 && y + height > _size.height()) {
++		_args.scroll->showRemainder(remainder);
++	}
++}
++
++float64 ScrollLayer::remainder() const {
++	return _args.scroll->remainder();
++}
++
++int ScrollLayer::remainderPixels() const {
++	return int(std::floor(_args.scroll->remainder() * _ratio + 0.5));
+ }
+ 
+ QRect ScrollLayer::ringRect(QRect visible) const {
+@@ -593,6 +645,7 @@ void ScrollLayer::renderFloating() {
+ 			i->valid = false;
+ 		}
+ 		i->state = entry.state;
++		i->stuck = entry.stuck;
+ 		i->rect = entry.rect;
+ 		if (i->valid) {
+ 			continue;
+diff --git a/ui/widgets/scroll_layer.h b/ui/widgets/scroll_layer.h
+index 80b197b55078881cdf555238e577e1ecab8a275a..6cb26cac5d14965aadb15f3c734d8333d212ced5 100644
+--- a/ui/widgets/scroll_layer.h
++++ b/ui/widgets/scroll_layer.h
+@@ -28,6 +28,7 @@ struct ScrollLayerFloating {
+ 	QRect rect;
+ 	int state = 0;
+ 	bool moves = false;
++	bool stuck = false;
+ };
+ 
+ using ScrollLayerUnderKey = std::array<uint64, 5>;
+@@ -66,6 +67,9 @@ public:
+ 	}
+ 	[[nodiscard]] bool covers(QPaintDevice *device) const;
+ 	[[nodiscard]] bool rendering() const;
++	[[nodiscard]] float64 remainder() const;
++	[[nodiscard]] int remainderPixels() const;
++	void restoreRemainder(float64 remainder);
+ 
+ private:
+ 	void refresh();
+@@ -75,6 +79,7 @@ private:
+ 		QRect rect;
+ 		int state = 0;
+ 		bool valid = false;
++		bool stuck = false;
+ 	};
+ 
+ 	[[nodiscard]] bool storeIs(QPaintDevice *device) const;
+@@ -94,6 +99,8 @@ private:
+ 	void contentDirty(const QRegion &region);
+ 	[[nodiscard]] QImage acquireImage(QSize size);
+ 	[[nodiscard]] int ringHeight() const;
++	void moved();
++	void showRestoredRemainder();
+ 	[[nodiscard]] QRect ringRect(QRect visible) const;
+ 	void clear();
+ 
+@@ -108,6 +115,7 @@ private:
+ 	base::Timer _idleTimer;
+ 	crl::time _movedAt = 0;
+ 	int _movedTo = 0;
++	float64 _restoredRemainder = 0.;
+ 	int _preparedTill = 0;
+ 	bool _movingDown = false;
+ 	bool _covered = false;
+@@ -119,6 +127,7 @@ private:
+ 	bool _underShared = false;
+ 	bool _active = false;
+ 	bool _switching = false;
++	bool _scrollAlive = true;
+ 	bool _rendering = false;
+ 
+ };

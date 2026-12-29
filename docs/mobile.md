@@ -40,6 +40,7 @@ on a phone the chat, the chat list and sliding pages are drawn as gpu layers, so
 | page slides, back swipe, side menu | `tele/mobile/page_motion` |
 
 - **repainting:** a layer keeps its pixels until something calls `update()` or `repaintItem()` for them. new code that changes how a row or a message looks has to do that, or the old picture stays.
+- **positions:** widgets stay on whole points. the touch engine passes the rest of the position to `ElasticScroll::showRemainder`, and the layer moves the picture by single pixels. lists without a layer move in whole points.
 - **strips:** one paint can be split into several strips. don't advance an animation or mark an image as complete in the middle of it.
 - **without the patch:** lists and pages are painted the usual way: slower, same picture. `kListsOnLayers` in `list_layers.cpp` turns off only the lists.
 - **android:** most of patch `0007` is shared qt code, but it was only built for ios. the files in `plugins/platforms/ios` need an android counterpart, and the backing store has to flush through rhi.
